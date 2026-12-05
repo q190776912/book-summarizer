@@ -202,14 +202,26 @@ def process_file(path, fix):
     # --- Pass 1g: <div>/​</div> blocks need surrounding blank lines ---
     # Without a blank line after </div>, following markdown (including $$ math)
     # is swallowed into the HTML block and never rendered.
-    fix_div = []  # (idx, 'before'|'after')
+    # 🔴 必须剥离块引用前缀后再判：证明块里的图写成 `>    </div>`，
+    # 旧版 `s = line.strip(); s == '</div>'` 只认顶层 div，引用块内漏检，
+    # 导致 Proof 中的公式缺空行仍能通过全量校验（Lee ISM ch11 §5 实测）。
+    # 空行判据同样按上下文：引用块里的裸 `>` 行就是合法空行。
+    _div_bq_re = re.compile(r'^(\s*(?:>\s*)+)')
+
+    def _div_parts(line):
+        m = _div_bq_re.match(line)
+        if m:
+            return m.group(1).rstrip(), line[m.end():].strip()
+        return '', line.strip()
+
+    fix_div = []  # (idx, 'before'|'after', blank_line_to_insert)
     for i, line in enumerate(lines):
-        s = line.strip()
-        if s.startswith('<div') and i > 0 and lines[i - 1].strip() != '':
-            fix_div.append((i, 'before'))
+        prefix, core = _div_parts(line)
+        if core.startswith('<div') and i > 0 and _div_parts(lines[i - 1])[1] != '':
+            fix_div.append((i, 'before', prefix))
             errors.append(f'line {i + 1}: missing blank line before <div> block')
-        if s == '</div>' and i + 1 < len(lines) and lines[i + 1].strip() != '':
-            fix_div.append((i, 'after'))
+        if core == '</div>' and i + 1 < len(lines) and _div_parts(lines[i + 1])[1] != '':
+            fix_div.append((i, 'after', prefix))
             errors.append(f'line {i + 1}: missing blank line after </div> — following content swallowed into HTML block')
 
     # --- Pass 1h: over-indented blockquote display math (`>    $$`) ---
@@ -456,8 +468,8 @@ def process_file(path, fix):
             operations.append((fi, 0, ('nested',)))
         for fi, side, is_bq, rest in fix_attached:
             operations.append((fi, 0, ('attached', side, is_bq, rest)))
-        for fi, where in fix_div:
-            operations.append((fi, 2, ('div', where)))
+        for fi, where, prefix in fix_div:
+            operations.append((fi, 2, ('div', where, prefix)))
         for fi, fi_end in fix_bq_indent:
             operations.append((fi, 0, ('bqindent', fi_end)))
         for fi, end in fix_bq_escape:
@@ -497,11 +509,14 @@ def process_file(path, fix):
                     new_lines = [prefix + rest + '\n', prefix + '$$\n']
                 lines[fi:fi + 1] = new_lines
             elif op[0] == 'div':
-                fi, where = _fi, op[1]
+                fi, where, prefix = _fi, op[1], op[2]
+                # 引用块内的 div 必须补 `>` 裸引用行；补裸空行会截断块引用，
+                # 触发 G 层「引用块断裂」并把后续证明正文甩到顶层。
+                blank = (prefix + '\n') if prefix else '\n'
                 if where == 'before':
-                    lines.insert(fi, '\n')
+                    lines.insert(fi, blank)
                 else:  # after
-                    lines.insert(fi + 1, '\n')
+                    lines.insert(fi + 1, blank)
             elif op[0] == 'nested':
                 fi = _fi
                 # Flatten nested blockquote display math (> > $$ → > $$)

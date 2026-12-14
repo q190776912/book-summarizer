@@ -86,6 +86,9 @@ from katex_heuristics import (
     find_swallowed_prefix_errors,
     find_bare_math_errors,
     find_display_fence_damage_errors,
+    find_emphasis_math_errors,
+    find_display_block_emphasis_errors,
+    find_bold_parse_failures,
     _fence_looks_like_math,
 )
 from katex_render import run_render_check
@@ -449,6 +452,22 @@ def process_file(path, fix):
             errors.append(
                 f'line {i + 1}: 结构性条目不应进入块引用（>），应独立成行顶层')
             fix_struct.append(('strip_bq', i))
+
+    # --- Pass 2b: Markdown emphasis crossing a $...$ math span ---
+    # Renderers parse Markdown emphasis before KaTeX; bare `*` / `_` inside
+    # math get paired into <em>/<strong> and split the formula into fragments
+    # that KaTeX can no longer match. check_katex's real-render layer only
+    # renders isolated LaTeX, so this class is invisible to it — detect here.
+    errors.extend(find_emphasis_math_errors(lines))
+
+    # --- Pass 2b-2: bold marker `**` failing to parse (renders literally) ---
+    errors.extend(find_bold_parse_failures(lines))
+
+    # --- Pass 2b-3: display-math $$ blocks — paragraph-level emphasis ---
+    # The three-line $$ convention makes each display formula one Markdown
+    # paragraph; bare `*` pairs across content lines (e.g. two `_{*}` in one
+    # block) and splits the formula before KaTeX renders.
+    errors.extend(find_display_block_emphasis_errors(lines))
 
     # --- Pass 2c: unclosed display math ($$ not closed at EOF) ---
     errors.extend(check_display_math_closure(lines))

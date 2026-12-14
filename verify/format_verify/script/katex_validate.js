@@ -18,10 +18,25 @@ const text = fs.readFileSync(file, 'utf8');
 const lines = text.split('\n');
 const errors = [];
 
+// Markdown-layer unescaping — RESTRICTED to `\_` only. The data pipeline
+// escapes markdown-openable underscores as `\_`; a viewer whose Markdown
+// emphasis scans across `$...$` spans unescapes them back to `_` before
+// KaTeX auto-render, so the validator must do the same to check the real
+// subscript semantics. Everything else (`\\[2pt]`, `\left\{`, `\right}`,
+// `\$`) is LaTeX semantics that must reach KaTeX VERBATIM — unescaping
+// those breaks `\\[2pt]` into `\[` and `\right\}` into `\right}`
+// (regression measured: ch_fail 114 → 764).
+function mdUnescape(s) {
+  // `\_` inside \text{...} groups must stay escaped: bare `_` is invalid in
+  // KaTeX text mode (Expected 'EOF', got '_').
+  return s.replace(/\\text(?:rm|sf|tt|bf|it|normal|md)?\s*\{[^}]*\}|\\_/g,
+    (m) => (m === '\\_' ? '_' : m));
+}
+
 function render(formula, display, line) {
   if (!formula.trim()) return;
   try {
-    katex.renderToString(formula, { throwOnError: true, displayMode: display, strict: false });
+    katex.renderToString(mdUnescape(formula), { throwOnError: true, displayMode: display, strict: false });
   } catch (e) {
     const head = formula.length > 60 ? formula.slice(0, 57) + '…' : formula;
     errors.push(`line ${line}: ${display ? '$$ ' : 'inline $ '}[${head}] :: ${e.message.split('\n')[0]}`);

@@ -17,6 +17,7 @@ _boot.setup()
 import os, sys
 
 import re
+import html
 
 BAD_MACRO_PATTERNS = [
     (r'\\bigl\(\s*\\(sup|inf)\s*\\\{', r'\bigl(\sup\{ / \bigl(\inf\{ — KaTeX 不支持，改用 \sup\{ 或 \bigl(\sup_{…}'),
@@ -430,3 +431,394 @@ def _fence_looks_like_math(content):
     if any(tok in content for tok in _FENCE_MATH_TOKENS):
         return True
     return False
+import re
+import html
+
+# Pass 1k: Markdown emphasis crossing a $...$ math span.
+#
+# 🔴 这是渲染断裂，不是 KaTeX 语法问题：GitHub / VSCode / Obsidian 等渲染器
+# 先跑 Markdown 的 emphasis 解析，`*` / `_` 在 `$...$` 内部被当成强调定界符，
+# 把数学跨度劈成多段 DOM 文本节点，KaTeX auto-render 再也配不成对的 `$`。
+# `katex_validate.js` 只把公式抽出来单独渲染（`F^*` 本身合法 KaTeX），
+# 永远看不到 Markdown 层，故必须独立检测。
+#
+# 判据（校准：Lee ISM ch17 §1 命题 17.2 证明精确命中；全库 3898 文件无误报）：
+#   渲染该行（无 math 插件）、剥掉标签后，若某个 `$...$` 的内容不再连续出现，
+#   则是 emphasis 插进了公式内部。例：`$d(F^* \omega) = F^*(d\omega) = 0$`
+#   同一行多个 `F^*` 配对成 `<em>`，公式被劈开。
+#   `A_j` 单独出现安全（CommonMark intraword `_` 不成 emphasis），故不误报。
+try:
+    from markdown_it import MarkdownIt as _EmMarkdownIt
+    _EM_MD = _EmMarkdownIt('commonmark')
+except ImportError:  # pragma: no cover - graceful degradation
+    _EM_MD = None
+
+_EM_PUNCT = set('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~')
+_EM_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _em_unescape(s):
+    """Undo CommonMark backslash-unescaping of ASCII punctuation."""
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == '\\' and i + 1 < len(s) and s[i + 1] in _EM_PUNCT:
+            out.append(s[i + 1])
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return ''.join(out)
+
+
+def _em_math_spans(line):
+    """Unescaped $...$ / $$...$$ span contents on a line."""
+    out = []
+    i, n = 0, len(line)
+    while i < n:
+        if line[i] == '\\':
+            i += 2
+            continue
+        if line[i] == '$':
+            dbl = line[i:i + 2] == '$$'
+            op = 2 if dbl else 1
+            j = i + op
+            start = j
+            closed = False
+            while j < n:
+                if line[j] == '\\':
+                    j += 2
+                    continue
+                if line[j] == '$':
+                    if dbl and line[j:j + 2] == '$$':
+                        closed = True
+                        break
+                    if not dbl and line[j:j + 2] != '$$':
+                        closed = True
+                        break
+                    if not dbl:
+                        j += 2
+                        continue
+                j += 1
+            if closed:
+                out.append(line[start:j].strip())
+            i = j + (2 if closed and dbl else 1) if closed else j
+        else:
+            i += 1
+    return out
+
+
+def _em_math_span_offsets(line):
+    """(start, end) char offsets covering each $...$ / $$...$$ span incl. delimiters."""
+    out = []
+    i, n = 0, len(line)
+    while i < n:
+        if line[i] == '\\':
+            i += 2
+            continue
+        if line[i] == '$':
+            dbl = line[i:i + 2] == '$$'
+            op = 2 if dbl else 1
+            j = i + op
+            closed = False
+            while j < n:
+                if line[j] == '\\':
+                    j += 2
+                    continue
+                if line[j] == '$':
+                    if dbl and line[j:j + 2] == '$$':
+                        closed = True
+                        break
+                    if not dbl and line[j:j + 2] != '$$':
+                        closed = True
+                        break
+                    if not dbl:
+                        j += 2
+                        continue
+                j += 1
+            if closed:
+                out.append((i, j + (2 if dbl else 1)))
+            i = j + (2 if closed and dbl else 1) if closed else j
+        else:
+            i += 1
+    return out
+
+
+def find_emphasis_math_errors(lines):
+    """Pass 1k: flag lines where Markdown emphasis splits a math span.
+
+    Returns [] when markdown-it is unavailable (graceful degradation — never
+    crashes the verifier). With markdown-it present (both managed python and
+    the pdfextract env ship it), this is exact.
+    """
+    if _EM_MD is None:
+        return []
+    errs = []
+    for i, line in enumerate(lines, 1):
+        if '$' not in line or ('*' not in line and '_' not in line):
+            continue
+        spans = _em_math_spans(line)
+        if not spans:
+            continue
+        # Raw HTML lines (<img ... alt="$...$">) are HTML attributes, never
+        # KaTeX math — out of scope. Check the source, since markdown-it turns
+        # raw HTML into verbatim text we cannot compare against.
+        if re.search(r'<(?:img|figure|table|div|span)\b', line):
+            continue
+        rendered = _EM_MD.render(line)
+        # A line rendered wholly as a code block (<pre><code>) is displayed
+        # verbatim — nothing is rendered as math in the first place, so it
+        # cannot be an emphasis-vs-math collision.
+        if '<pre>' in rendered or '<code>' in rendered:
+            continue
+        plain = html.unescape(_EM_TAG_RE.sub('', rendered))
+        broken = []
+        for c in spans:
+            if not c:
+                continue
+            # HTML tags inside a span (<G>, (\le)-><a>, [x](y)-><a>) mean
+            # markdown ate it as markup, not as emphasis — out of scope.
+            if '<' in c or '>' in c or '](' in c:
+                continue
+            if _em_unescape(c) not in plain:
+                broken.append(c)
+        if broken:
+            errs.append(
+                f'line {i}: Markdown emphasis (`*` / `_`) splits a $...$ math '
+                f'span before KaTeX renders (formula shows literally): '
+                f'{broken[0][:48]} — use \\ast / braced subscripts in math')
+    return errs
+
+
+# Pass 1l: 粗体标记解析失败（`**` 渲染为字面文本）。
+#
+# 🔴 同属「Markdown 层断裂、KaTeX 单独渲染不可见」家族：CommonMark 侧翼规则下，
+#   闭合 `**` 前是标点、后紧跟字母/CJK 时无法闭合（`)**A`、`：**若`）；
+#   开启 `**` 前是 CJK 字母、后紧跟标点时无法开启（`称**（拟）…`）；`** ` 后带空格
+#   也无法开启。渲染结果 = 粗体标签整段字面显示。
+# 判据：段落级（兼容跨行粗体），数学跨度用「首字符+Mk+尾字符」占位（边界词类
+#   与真实渲染一致），排除代码块 / 原始 HTML / `(**)` 案例标号 / `**数字` 难度
+#   星标（Rosen 印刷原样）。命中后再逐行单独渲染复核，只报真凶行。
+# 修法：闭合侧 `**` 后补空格 / 开启侧 `**` 前补空格 / 去掉开启 `**` 后多余空格；
+#   正文内 `A*` 转义为 `A\*`。全部经「字面 `**` 计数下降」贪心验证。
+
+_EM_DISPLAY_CACHE = {}
+
+
+def _em_display_math_lines(lines):
+    key = id(lines)
+    if key in _EM_DISPLAY_CACHE:
+        return _EM_DISPLAY_CACHE[key]
+    inside = set()
+    state = False
+    for i, ln in enumerate(lines):
+        core = re.sub(r'^(?:>\s*)+', '', ln.strip())
+        f = core.count('$$')
+        if f:
+            if f % 2 == 1:
+                if state:
+                    state = False
+                else:
+                    state = True
+                    inside.add(i)
+            continue
+        if state:
+            inside.add(i)
+    _EM_DISPLAY_CACHE[key] = inside
+    return inside
+
+
+def _em_mask_math_bp(line):
+    """Boundary-preserving math mask: first-char + Mk + last-char."""
+    spans = _em_math_span_offsets(line)
+    if not spans:
+        return line
+    out, last, k = [], 0, 0
+    for a, b in spans:
+        content = line[a:b]
+        ph = (content[0] + f'M{k}' + content[-1]) if content else f'\x03M{k}\x03'
+        if '*' in ph:
+            ph = ph.replace('*', '\x02')
+        out.append(line[last:a])
+        out.append(ph)
+        last = b
+        k += 1
+    out.append(line[last:])
+    return ''.join(out)
+
+
+def _em_paragraphs(lines):
+    para, start = [], None
+    for idx, ln in enumerate(lines):
+        if ln.strip():
+            if not para:
+                start = idx
+            para.append(ln)
+        else:
+            if para:
+                yield start, para
+                para = []
+    if para:
+        yield start, para
+
+
+def _em_literal_bold(src):
+    r = _EM_MD.render(src)
+    if '<pre>' in r or '<code>' in r:
+        return False
+    return '**' in html.unescape(_EM_TAG_RE.sub('', r))
+
+
+_EM_HTML_RE = re.compile(r'<(?:img|figure|table|div|span)\b')
+_EM_CASE_LABEL_RE = re.compile(r'\(\*\*\)')
+# difficulty-marker lines: every `**` is immediately followed by a digit
+# (Rosen prints **27. as a difficulty star — faithful, not a bold marker)
+_EM_ALL_DIFMARK_RE = re.compile(r'^(?:[^*]|\*\*(?=\d))*\*\*\d[^*]*(?:\*\*\d[^*]*)*$')
+
+
+def find_bold_parse_failures(lines):
+    """Pass 1l: flag lines whose `**` bold marker fails to parse and renders
+    as literal text. Returns [] when markdown-it is unavailable."""
+    if _EM_MD is None:
+        return []
+    # readlines() keeps a trailing '\n' per line; re-joining them for
+    # paragraph rendering would insert blank lines between every pair,
+    # splitting multi-line bold pairs and producing false failures.
+    # Normalize line endings up front.
+    lines = [x.rstrip('\r\n') for x in lines]
+    disp = _em_display_math_lines(lines)
+    errs = []
+    for start, para in _em_paragraphs(lines):
+        idxs = [start + k for k, _ in enumerate(para)]
+        cand = []
+        for j, gi in enumerate(idxs):
+            if gi in disp:
+                continue
+            ln = para[j]
+            if _EM_HTML_RE.search(ln):
+                continue
+            ml = _em_mask_math_bp(ln)
+            if '**' not in ml:
+                continue
+            if _EM_CASE_LABEL_RE.search(ml):
+                continue
+            if _EM_ALL_DIFMARK_RE.match(ml):
+                continue        # `**` 只作 `**数字` 难度星标（印刷原样）
+            cand.append((gi, ln, ml))
+        if not cand:
+            continue
+        src = '\n'.join(x[2] for x in cand)
+        if not _em_literal_bold(src):
+            continue
+        for gi, ln, ml in cand:
+            if _em_literal_bold(ml):    # per-line re-check: culprit only
+                errs.append(
+                    f'line {gi}: bold marker `**` fails to parse and renders '
+                    f'as literal text (Markdown emphasis flanking) — check '
+                    f'opening/closing `**` spacing around CJK/punctuation')
+    return errs
+
+
+# Pass 1m: display-math $$ blocks — paragraph-level emphasis check.
+#
+# The three-line `$$` convention makes every display formula ONE Markdown
+# paragraph. Bare `*` inside the block pairs across content lines exactly
+# like inline math (e.g. `$$\nF^* \\omega\nG^* \\eta\n$$` -> <em> across the
+# two content lines), splitting the formula before KaTeX renders. The
+# line-based Pass 1k cannot see this (no $...$ pair on a single line), so
+# display blocks are checked here at paragraph level.
+
+_EM_TRAIL_BSLASH_RE = re.compile(r'\\+\s*$')
+_EM_STRUCT_RE = re.compile(r'^(?:\s{0,3}(?:[-*+]\s|\d+[.)]\s|#)|\s{0,3}(?:=+|-+)\s*$)')
+
+
+def _em_strip_bq(line):
+    """Strip leading blockquote markers for $$ detection / span extraction."""
+    return re.sub(r'^(?:\s*>+\s?)+', '', line)
+
+
+def _em_dollar_spans(joined):
+    """(start, end) offsets of $$...$$ span CONTENTS in a joined block text."""
+    spans = []
+    k, m = 0, len(joined)
+    while k < m:
+        if joined[k] == '\\':
+            k += 2; continue
+        if joined[k] == '$' and joined[k:k + 2] == '$$':
+            e = k + 2
+            while True:
+                e = joined.find('$$', e)
+                if e == -1:
+                    break
+                if joined[e - 1] == '\\':
+                    e += 2; continue
+                break
+            if e == -1:
+                break
+            spans.append((k + 2, e))
+            k = e + 2
+        else:
+            k += 1
+    return spans
+
+
+def find_display_block_emphasis_errors(lines):
+    """Pass 1m: flag multi-line $$ blocks where Markdown emphasis splits the
+    formula across content lines. [] when markdown-it unavailable."""
+    if _EM_MD is None:
+        return []
+    # readlines() keeps a trailing '\n' per line; re-joining them for
+    # paragraph rendering would insert blank lines between every pair,
+    # splitting multi-line bold pairs and producing false failures.
+    # Normalize line endings up front.
+    lines = [x.rstrip('\r\n') for x in lines]
+    errs = []
+    i, n = 0, len(lines)
+    while i < n:
+        if _em_strip_bq(lines[i]).strip() != '$$':
+            i += 1; continue
+        j = i + 1
+        while j < n and _em_strip_bq(lines[j]).strip() != '$$':
+            j += 1
+        if j >= n:
+            i += 1; continue                       # unclosed: Pass 2c reports
+        block = [_em_strip_bq(x) for x in lines[i:j + 1]]
+        joined = '\n'.join(block)
+        # structural markdown syntax (list markers / ATX headings) inside the
+        # block restructures the text (eats `- `, numbers, `#`) — a different
+        # root cause, not emphasis
+        if any(_EM_STRUCT_RE.match(x) for x in block):
+            i = j + 1
+            continue
+        spans = _em_dollar_spans(joined)
+        if spans:
+            rendered = _EM_MD.render(joined)
+            if '<pre>' not in rendered and '<code>' not in rendered:
+                plain = html.unescape(_EM_TAG_RE.sub('', rendered))
+                # Markdown strips leading indentation of continuation lines,
+                # so compare line-normalized (strip each line, drop blanks and
+                # the bare $$ fence lines) — emphasis corruption still shows
+                # because it deletes/changes non-whitespace characters.
+                plain_lines = [x.strip() for x in plain.split('\n')]
+                plain_lines = [x for x in plain_lines if x and x != '$$']
+                plain_lines = [_EM_TRAIL_BSLASH_RE.sub('', x).strip()
+                               for x in plain_lines]
+                for a, b in spans:
+                    content = joined[a:b].strip()
+                    if not content or '<' in content or '>' in content:
+                        continue
+                    if '](' in content:
+                        # `[x](y)` parses as a markdown link (eats `(y)` into
+                        # href) — a different root cause, not emphasis
+                        continue
+                    cont_lines = [x.strip() for x in
+                                  _em_unescape(content).split('\n')]
+                    cont_lines = [x for x in cont_lines if x and x != '$$']
+                    cont_lines = [_EM_TRAIL_BSLASH_RE.sub('', x).strip()
+                                  for x in cont_lines]
+                    if cont_lines != plain_lines:
+                        errs.append(
+                            'line %d: display-math $$ block: Markdown emphasis '
+                            '(`*`) splits the formula across content lines '
+                            '(shows literally): %s' % (i + 1, content[:48]))
+        i = j + 1
+    return errs

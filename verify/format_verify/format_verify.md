@@ -59,12 +59,20 @@ $$x = y$$
 | 7 | `$$\text{N}pt\]` 对齐参数 | `\\[\text{N}pt]` 被改写为 `$$\text{N}pt]` |
 | 8 | `$$` 块内空行 | 空白行插入 `$$` 内部，部分渲染器中断显示块 |
 | 9 | 展示围栏损伤：转义 `\$\$`、重复 `$$`、`$$` 块内 body 被 `$…$` 包裹 | 批量正则把「孤立数学行提升为展示块」时留下；三类都非法 KaTeX |
+| 12 | `$...$` 内裸 `*` / `_` 被 Markdown 强调解析劈开 | 🔴 **不是 KaTeX 语法问题**：渲染器先跑 Markdown emphasis，行内多个 `F^*` 配成 `<em>`，把 `$...$` 劈成多段 DOM 文本节点，KaTeX auto-render 再也配不成 `$` 对 → 公式字面显示。`katex_validate.js` 把公式抽出来单独渲染，永远看不到 Markdown 层，故旧版全绿漏检 |
 
 > 修复由 `verify/format_verify/script/fix_katex.py`（code `C`，纯字符串变换，不含 `check_katex --fix` 的级联破坏风险）一站式覆盖模式 1–11（含单行 `$$…$$` 显示数学拆分、展示围栏损伤归一）；亦可独立运行 `python verify/format_verify/script/fix_katex.py <book_dir>`（加 `--dry-run` 预览；🔴 独立 CLI 自 2026-09 起内置 PREFLIGHT 写回守卫，与 `verify --fix` 同级），复验 `python verify/format_verify/script/check_katex.py <file>`。
 >
 > 🔴 **模式 11 的判定（展示围栏损伤归一）**：一处批量正则若想把「孤立数学行提升为展示块」，会留下三种形态——① 围栏被转义成 `\$\$`（该块根本没进数学模式）；② 同一前缀的 `$$` 在相邻两行重复（空块把后续围栏配对整体错位，块内 `\tag` 全被挤出块外）；③ `$$` 块 body 被行内 `$…$` 包裹（`$` 在 `$$…$$` 内永远非法 → KaTeX `Can't use function '$' in math mode`）。三者都由模式 11 归一（剥内层 `$`、折叠重复围栏、还原 `\$\$`、补回块内丢失的 `>` 前缀）。检测侧由 `check_katex` Pass 1g（`find_display_fence_damage_errors`，纯行形态、不需渲染即可报）与写源单元门控的 F8 同步覆盖；回归测试见 `verify/tests/test_fix_katex_fence.py`。
 >
 > 🔴 **模式 2 的保守判定（2026-08 Kreyszig 事故修复）**：旧启发式「块内含中文且首行非反斜杠命令 → 拆围栏」把 `\text{中文}` 公式与字母开头的合法显示式（如 `p(\alpha x)=… \text{对所有 }…`）成批误拆（单章最多 -14 对围栏）。现规则：剥离 `$…$` 行内段后，仅当**行外文本含 CJK 散文且全块无任何 LaTeX 结构**（无命令/`&`/`^`/`_`/`{}`/`\begin{}`）或包裹 `##` 标题时才拆；纯关系式（`x=y+z.` 这类无命令块）一律保留围栏（疑错从有）。回归测试见 `verify/tests/test_fix_katex_fence.py`。
+>
+> 🔴 **模式 12 的判定与修复（2026-12 Lee ISM 命题 17.2 事故修复；同日三轮迭代后的终局口径）**：Markdown emphasis 在 KaTeX 之前解析，行内/段落内裸 `*` / `_` 配对成 `<em>` 会把公式劈成多段 DOM 文本节点，KaTeX auto-render 配不成 `$` 对。三个检测 pass（均在 `katex_heuristics.py`，markdown-it 不可用时优雅降级）：
+> - **Pass 1k `find_emphasis_math_errors`**：行级渲染，若某 `$…$` 内容不再连续出现即报；排除代码块、`<img alt>`、`[x](y)`/`(\le)` 链接等异根因。
+> - **Pass 1l `find_bold_parse_failures`**：段落级渲染，`**` 无法闭合时整段字面显示；数学跨度用「首字符+Mk+尾字符」占位保持侧翼判定一致；排除代码块/HTML/`(**)`案例标号/`**数字`难度星标（Rosen 印刷原样）。
+> - **Pass 1m `find_display_block_emphasis_errors`**：三行 `$$` 惯例使展示公式为单段，裸 `*`/`_` **跨内容行**配对（行级看不见）。比较用**行级规范化**（markdown 剥续行行首缩进）；异根因排除：`](` 链接、行首列表/`#`/独行 `=`/`-`（setext，`_EM_STRUCT_RE` 容 0-3 缩进）、行尾单 `\`（hard-break，剥后须再 strip）。
+>
+> **修法（终局，等价性已逐类用 node KaTeX 验证）**：① 公式内（含展示块内容）裸 `*` → `\ast`，`\ast` 紧贴字母补空格（`F^\astM`→`F^\ast M`）；**排除** `\text{…}` 组（text mode 无 `\ast`）与 `\tag{…}` 内容及 `\tag*`/`\operatorname*` 等控制字星号语法（`\ast` 会破坏 limits/标签语义）。② 下划线只修**开启端**（CommonMark run 级判据）：`_` 前为标点 → `\_`；前为空白 → 删空白；前为字母数字（intraword，如 `x_i`）→ 永不开启，不动。🔴 ` _`（前加空格）是**错误变换**——intraword `_` 本安全，加空格反而造开启端；`\relax_` 否决（subscript 附着变空基）；`\sb` KaTeX 未定义。③ `katex_validate.js` 加 **mdUnescape**：viewer 的 markdown emphasis 跨 `$…$` 扫描时会先把 `\_` 还原成 `_` 再喂 KaTeX，校验器须同步（仅 `\_`；`\text{…}` 组内的 `\_` 保留——text mode 裸 `_` 非法）。回归测试 `verify/tests/test_emphasis_math_span.py`（20 例）。🔴 **调用方行尾陷阱**：`check_katex.process_file` 用 `readlines()`（每行带尾 `\n`），三个 `find_*` 入口各自 `rstrip('\r\n')` 归一——否则段落 join 会在每对行间多出空行，跨行粗体对被打断成假阳性（a-friendly ch27 实测 2 条假 FAIL）。
 
 #### 手动修复要点
 - **模式 1（缺闭合 `$`）**：搜"奇数个 `$` 的行"，查是否以 `$formula，` / `$formula.` 结尾且之后有 `$$`；在末尾标点前补 `$`（如 `记 $\langle h,\mu\rangle=\int_X h(x)\,\mu(dx).`）。

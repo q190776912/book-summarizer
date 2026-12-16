@@ -171,20 +171,40 @@ def check_g_quote_continuity(md_file):
     out = []
     in_block = False
     body_seen = False      # 头行之后是否出现过 `>` 正文行（判「半包」）
+    pure_label_head = None  # 最近一个纯标签头的行号（判「直接裸正文」半包）
     for i in range(n):
         ln = lines[i]
         if G_ITEM_BQ_HEAD_RE.match(ln):
             in_block = True
             # run-in 头自带正文 = 块在该行已完整；只有纯标签头才需要看后续 `>` 行
             body_seen = bool(item_head_inline_body(ln))
+            pure_label_head = None if body_seen else i
             continue
         if G_TERM.match(ln) and not ln.lstrip().startswith('>'):
             in_block = False
+            pure_label_head = None
             continue
         if ln.startswith('>'):
             if ln.strip() not in ('>', '> '):
                 body_seen = True
+                pure_label_head = None      # quoted body follows — block fine
             continue
+        # 🔴 纯标签头 `> **证明**：` 后**直接**（无空行）跟裸编号步骤/散文：
+        # 旧判据只看「裸空行劈开块」，漏掉这一形态（Weibel CN 41 处、
+        # Lee ISM 例8.36 2026-12-16 实测：标签在块内、1./2./(a) 全裸奔）。
+        if pure_label_head is not None and ln.strip():
+            nx = ln.strip()
+            is_step = bool(re.match(r'^(?:\d{1,3}[.)．]\s|\(?[A-Za-z][.)]\s)', nx))
+            is_div = nx.startswith(('---', '#', '<')) or bool(re.match(r'^\*\*[^*]', nx))
+            if is_step and not is_div:
+                out.append(f"  x L{i+1}: pure label head (L{pure_label_head+1}) "
+                           f"followed by BARE proof/example body "
+                           f"(L{i+1}: {nx[:40]}) — wrap body into the > block")
+                pure_label_head = None
+                in_block = False
+                continue
+            if not is_div:
+                pure_label_head = None      # ordinary bare prose — not our shape
         # Only flag truly bare blank lines (no `>` prefix), not empty blockquote
         # lines (`> ` or `>`) which keep the blockquote contiguous.
         if in_block and ln.strip() == '' and not ln.startswith('>'):

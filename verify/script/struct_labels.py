@@ -220,15 +220,25 @@ def item_head_inline_body(ln):
     印面分叉。故 run-in 头必须视为**块已完整**：块后散文若要分隔，由 I 层按既有规则追
     `---`（该层用「块内另有正文行」定义完整，不受本次影响）。
     """
-    m = G_ITEM_BQ_HEAD_RE.match(ln)
+    # 🔴 用「该行**最后**一个 `**` 之后」取正文，不用 `G_ITEM_BQ_HEAD_RE`
+    # 的 match.end()。后者对中文定中倒装分支（`> **证明**：`）只匹配到
+    # 「证明」就结束，rest 里残留 `**：`，`find('**')` 后 tail='：' 被误当
+    # 正文 → 纯标签头被判 run-in → 半包 Proof 全库漏检（Weibel CN 41 处、
+    # Lee ISM 例8.36 2026-12-16 实测）。
+    # 🔴 取「**第一个**粗体标签闭合 `**` 之后」的正文——不能用 rfind：
+    # run-in 头行正文里可能还有第二组 `**`（Lee ISM 流形导论 ch14
+    # `> **Example.** … an **abelian Lie algebra**.` 实测），rfind 会取到
+    # 行尾那个，把非空正文误判为纯标签头。
+    m = re.match(r'^\s*>\s*\*\*[^*]+\*\*(.*)$', ln)
     if not m:
         return None
-    rest = ln[m.end():]
-    k = rest.find('**')
-    if k < 0:
+    tail = m.group(1).strip().strip('：:。.').strip()
+    if not tail:
         return None
-    tail = rest[k + 2:].strip()
-    return tail or None
+    # 标签括注（如 `（Koszul）`）是标签的一部分，不是正文
+    if re.fullmatch(r'[（(][^)）]{1,20}[)）]', tail):
+        return None
+    return tail
 
 
 # ── 共享「条目级 --- 分隔线」补齐（I-LAYER 检测逻辑的唯一实现） ────────────

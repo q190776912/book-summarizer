@@ -67,12 +67,12 @@ $$x = y$$
 >
 > 🔴 **模式 2 的保守判定（2026-08 Kreyszig 事故修复）**：旧启发式「块内含中文且首行非反斜杠命令 → 拆围栏」把 `\text{中文}` 公式与字母开头的合法显示式（如 `p(\alpha x)=… \text{对所有 }…`）成批误拆（单章最多 -14 对围栏）。现规则：剥离 `$…$` 行内段后，仅当**行外文本含 CJK 散文且全块无任何 LaTeX 结构**（无命令/`&`/`^`/`_`/`{}`/`\begin{}`）或包裹 `##` 标题时才拆；纯关系式（`x=y+z.` 这类无命令块）一律保留围栏（疑错从有）。回归测试见 `verify/tests/test_fix_katex_fence.py`。
 >
-> 🔴 **模式 12 的判定与修复（2026-12 Lee ISM 命题 17.2 事故修复；同日三轮迭代后的终局口径）**：Markdown emphasis 在 KaTeX 之前解析，行内/段落内裸 `*` / `_` 配对成 `<em>` 会把公式劈成多段 DOM 文本节点，KaTeX auto-render 配不成 `$` 对。三个检测 pass（均在 `katex_heuristics.py`，markdown-it 不可用时优雅降级）：
-> - **Pass 1k `find_emphasis_math_errors`**：行级渲染，若某 `$…$` 内容不再连续出现即报；排除代码块、`<img alt>`、`[x](y)`/`(\le)` 链接等异根因。
-> - **Pass 1l `find_bold_parse_failures`**：段落级渲染，`**` 无法闭合时整段字面显示；数学跨度用「首字符+Mk+尾字符」占位保持侧翼判定一致；排除代码块/HTML/`(**)`案例标号/`**数字`难度星标（Rosen 印刷原样）。
-> - **Pass 1m `find_display_block_emphasis_errors`**：三行 `$$` 惯例使展示公式为单段，裸 `*`/`_` **跨内容行**配对（行级看不见）。比较用**行级规范化**（markdown 剥续行行首缩进）；异根因排除：`](` 链接、行首列表/`#`/独行 `=`/`-`（setext，`_EM_STRUCT_RE` 容 0-3 缩进）、行尾单 `\`（hard-break，剥后须再 strip）。
+> 🔴 **模式 12 的判定与修复（2026-12-16 终局：渲染器＝数学插件架构，emphasis pass 已全部停用）**：用户确认实际 viewer 为 Obsidian / Typora / VSCode(math插件) / GitHub —— `$…$` / `$$…$$` 由数学插件在 Markdown emphasis **之前**提取为 raw span，公式内的裸 `*` / `_` 永远不参与强调配对。故 **Pass 1k `find_emphasis_math_errors` 与 Pass 1m `find_display_block_emphasis_errors` 已从 `check_katex.process_file` 校验链移除（函数保留但不再调用）**——它们在无 math 插件的 markdown-it 模型下会把 `}_{`、`^{*}` 判为强调劈公式，在该渲染器下全是误报。
 >
-> **修法（终局，等价性已逐类用 node KaTeX 验证）**：① 公式内（含展示块内容）裸 `*` → `\ast`，`\ast` 紧贴字母补空格（`F^\astM`→`F^\ast M`）；**排除** `\text{…}` 组（text mode 无 `\ast`）与 `\tag{…}` 内容及 `\tag*`/`\operatorname*` 等控制字星号语法（`\ast` 会破坏 limits/标签语义）。② 下划线只修**开启端**（CommonMark run 级判据）：`_` 前为标点 → `\_`；前为空白 → 删空白；前为字母数字（intraword，如 `x_i`）→ 永不开启，不动。🔴 ` _`（前加空格）是**错误变换**——intraword `_` 本安全，加空格反而造开启端；`\relax_` 否决（subscript 附着变空基）；`\sb` KaTeX 未定义。③ `katex_validate.js` 加 **mdUnescape**：viewer 的 markdown emphasis 跨 `$…$` 扫描时会先把 `\_` 还原成 `_` 再喂 KaTeX，校验器须同步（仅 `\_`；`\text{…}` 组内的 `\_` 保留——text mode 裸 `_` 非法）。回归测试 `verify/tests/test_emphasis_math_span.py`（20 例）。🔴 **调用方行尾陷阱**：`check_katex.process_file` 用 `readlines()`（每行带尾 `\n`），三个 `find_*` 入口各自 `rstrip('\r\n')` 归一——否则段落 join 会在每对行间多出空行，跨行粗体对被打断成假阳性（a-friendly ch27 实测 2 条假 FAIL）。
+> 🔴 **致命教训（2026-12-16）**：曾按「emphasis 先跑」模型把公式内可开启的 `_` 转义成 `\_`——在数学插件架构下 KaTeX 收到字面 `\_`，**下标结构完全消失**（`msupsub` 标记丢失），全库 120,076 处角标被毁。已全部回滚为裸 `_`（pristine 备份重建）。**结论：公式内 `_` 一律裸写，不做任何 escape / 加空格；`\relax_`（附着空基）、` _`（造开启端）同样禁止。** 校验器 `katex_validate.js` 的 mdUnescape 保持「仅 `\_` 且 `\text{…}` 组内保留」——那是对 pristine 合法字面下划线的建模，不是对强调的补偿。
+>
+> **保留的有效规则**：① Pass 1l `find_bold_parse_failures` 仍检测**散文** `**` 无法闭合（段落级渲染、首尾字符占位掩码、排除代码块/HTML/`(**)`/难度星）；② 裸 `*` → `\ast` 的变换仍可用（KaTeX 等价），`\ast` 紧贴字母补空格、排除 `\text{…}`/`\tag{…}`/`\tag*`/`\operatorname*`；③ `\operatorname*{X}` → `\operatorname{X}\limits`（命令星语法，KaTeX HTML 恒等）；④ 调用方 `readlines()` 行尾 `\n` 须在 `find_*` 入口 `rstrip('\r\n')` 归一。回归测试 `verify/tests/test_emphasis_math_span.py`（Pass 1l 部分仍有效）。
+>
 
 #### 手动修复要点
 - **模式 1（缺闭合 `$`）**：搜"奇数个 `$` 的行"，查是否以 `$formula，` / `$formula.` 结尾且之后有 `$$`；在末尾标点前补 `$`（如 `记 $\langle h,\mu\rangle=\int_X h(x)\,\mu(dx).`）。

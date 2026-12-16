@@ -453,21 +453,14 @@ def process_file(path, fix):
                 f'line {i + 1}: 结构性条目不应进入块引用（>），应独立成行顶层')
             fix_struct.append(('strip_bq', i))
 
-    # --- Pass 2b: Markdown emphasis crossing a $...$ math span ---
-    # Renderers parse Markdown emphasis before KaTeX; bare `*` / `_` inside
-    # math get paired into <em>/<strong> and split the formula into fragments
-    # that KaTeX can no longer match. check_katex's real-render layer only
-    # renders isolated LaTeX, so this class is invisible to it — detect here.
-    errors.extend(find_emphasis_math_errors(lines))
-
-    # --- Pass 2b-2: bold marker `**` failing to parse (renders literally) ---
-    errors.extend(find_bold_parse_failures(lines))
-
-    # --- Pass 2b-3: display-math $$ blocks — paragraph-level emphasis ---
-    # The three-line $$ convention makes each display formula one Markdown
-    # paragraph; bare `*` pairs across content lines (e.g. two `_{*}` in one
-    # block) and splits the formula before KaTeX renders.
-    errors.extend(find_display_block_emphasis_errors(lines))
+    # 2b/2b-3 (find_emphasis_math_errors / find_display_block_emphasis_errors)
+    # were REMOVED on 2026-12-16. They modeled a markdown-first renderer where
+    # emphasis runs across `$...$` spans. The user's actual viewers (Obsidian /
+    # Typora / VSCode-math / GitHub) extract math as RAW spans BEFORE emphasis,
+    # so bare `*` / `_` inside math are safe. Worse, "fixing" `_` as `\_`
+    # makes KaTeX render a literal underscore with NO subscript (msupsub lost)
+    # — 120,076 subscripts were destroyed library-wide. Never re-enable these.
+    # Keep Pass 1l (bold-parse-failure) — it checks prose `**` outside math.
 
     # --- Pass 2c: unclosed display math ($$ not closed at EOF) ---
     errors.extend(check_display_math_closure(lines))

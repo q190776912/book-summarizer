@@ -373,6 +373,97 @@ def iter_judged_units(
         yield (i, u.get("type") or "单元", raw_key, anchor[0], anchor[1])
 
 
+
+# ---------------------------------------------------------------------------
+# 同页内「节头 ↔ 编号条目」相对序判据（2026-12-22 Katok ch16/ch17 实测补盲）
+# ---------------------------------------------------------------------------
+# 判据 3「页码相等允许」把同页内的先后交给 B 层；但 B 层 ORDERING 只比**同一节前缀
+# 内**的编号序列，且 `## §N.M` 节头不在编号流里 ⇒ 同页的「上一节尾巴落在新节头之后」
+# 与「本节开头留在上一节末尾」两形态整体失明。Katok ch16/ch17 实测：
+#   * p541 定理16.2.1、推论16.2.2 排在 `## §16.2` 之前（本节开头错位）；
+#   * p558 习题 17.1.1–17.1.4 排在 `## §17.2` 之后（上一节尾巴跨节）。
+# 根因在 structure 阶段（章内单号正文节头被扫节器拒，页眉 C.N 被当节锚点），
+# 但下游需要一条独立、不依赖契约树挂接的同页序判据才能拦住。
+# 真值来源：条目**自身印刷编号**的小节前缀（如 `定理16.2.1` → `16.2`、
+# `17.1.4` → `17.1`，只认 3+ 分量号；2 分量章级编号不可推断，跳过）。
+# 跨 61 书全部契约 + 双侧 manifest 普查：修复前 Katok 6 条全命中、另查出
+# 4 章同类真错位；Katok ch16/17 修复后归零。
+
+_NUM_TAIL_RE = re.compile(r"(\d+(?:\.\d+)+)\s*\*?$")
+
+
+def _num_tail(nk):
+    m = _NUM_TAIL_RE.search(str(nk or ""))
+    return m.group(1) if m else None
+
+
+def _section_related(a, b):
+    """同节，或一方是另一方的点分子节（嵌套节内的条目合法）。"""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def check_same_page_section_order(
+    contract: Optional[Dict[str, Any]],
+    stream: Optional[List[Any]] = None,
+) -> List[str]:
+    """检查**同一页内**节头与编号条目的相对序（Katok ch16/ch17 补盲）。
+
+    ``stream=None`` 走契约前序（``_iter_anchor_nodes``，供 ``check_contract_anchors``）；
+    否则 ``stream`` 为 :func:`iter_judged_units` 的产出（清单序 / 交付序，
+    供 :func:`check_unit_order` / :func:`check_delivered_order`）。
+
+    逐页看：若同页存在 ``section`` 节点，则对每条带数字尾的编号条目，
+    取「同页最近的前一个节头」为其槽位：
+      * 槽位节头与本条编号前缀**不相关**（上一节条目落在下一节头之后）→ 报；
+      * 槽位为空（本页条目在节头之前，接续上一页）但本页后面有**号完全相同**
+        的节头（本节开头留在上一节末尾）→ 报。
+    嵌套节（父节条目位于其子节头之前）合法，不报。
+    嵌套节（``16.2`` / ``16.2.1``）与章末 dash 习题豁免维持不变。
+    """
+    if not isinstance(contract, dict):
+        return []
+    if stream is None:
+        entries = [(str(node.get("key")), nk, page, node.get("type"))
+                   for node, nk, page, _pkey in _iter_anchor_nodes(contract)]
+    else:
+        entries = [(str(key), norm_secnum(key), int(page), label)
+                   for _i, label, key, page, _order in stream]
+    pages: Dict[int, List[Tuple[int, str, Any, Any]]] = {}
+    for i, (key, nk, page, ntype) in enumerate(entries):
+        pages.setdefault(int(page), []).append((i, key, nk, ntype))
+    problems: List[str] = []
+    for page, items in sorted(pages.items()):
+        secs = [(i, nk) for i, _key, nk, ntype in items if ntype == "section"]
+        if not secs:
+            continue
+        for i, key, nk, ntype in items:
+            if ntype in ("section", "proof"):
+                continue
+            tail = _num_tail(nk)
+            if not tail or dash_exempt(key, ntype):
+                continue
+            # 只有 3+ 分量编号（17.1.4 / 定理16.2.1）自带小节归属；2 分量号
+            # （章级 Exercise 2.6 / 评注5.3）不可推断，一律跳过避免假阳。
+            if tail.count(".") < 2:
+                continue
+            own = tail.rsplit(".", 1)[0]
+            prev_sec = None
+            for si, snk in secs:
+                if si < i:
+                    prev_sec = snk
+                else:
+                    break
+            next_sec = next((snk for si, snk in secs if si > i), None)
+            if prev_sec is not None and not _section_related(own, prev_sec):
+                problems.append(
+                    "同页节头错位：条目 %s「%s」（原书 p%d，属节 §%s）排在节头 §%s 之后"
+                    "——上一节尾巴跨节" % (ntype, key, page, own, prev_sec))
+            elif prev_sec is None and next_sec is not None and own == next_sec:
+                problems.append(
+                    "同页节头错位：条目 %s「%s」（原书 p%d，属节 §%s）排在节头 §%s 之前"
+                    "——本节开头留在上一节末尾" % (ntype, key, page, own, next_sec))
+    return problems
+
 def check_unit_order(
     contract: Optional[Dict[str, Any]],
     units: List[Dict[str, Any]],
@@ -388,9 +479,11 @@ def check_unit_order(
     每条问题含：出问题的单元（type / key / 页码）+ 被其「插队」的参照单元（key / 页码），
     便于定位「谁不该出现在这里」。
     """
+    judged = list(iter_judged_units(contract, units))
     return _monotonic_problems(
         [(label, key, page, order)
-         for _i, label, key, page, order in iter_judged_units(contract, units)])
+         for _i, label, key, page, order in judged]
+    ) + check_same_page_section_order(contract, judged)
 
 
 # 契约自身锚点自查（build_structure 落盘前的结构闸，判据 2c）
@@ -488,7 +581,7 @@ def check_contract_anchors(contract: Optional[Dict[str, Any]]) -> List[str]:
             max_ref = ("%s「%s」" % (node.get("type") or "?", nk), nk, page,
                        node.get("type") or "")
     _flush()
-    return problems
+    return problems + check_same_page_section_order(contract)
 
 
 # ---------------------------------------------------------------------------

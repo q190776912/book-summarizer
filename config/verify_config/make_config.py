@@ -442,6 +442,84 @@ def _detect_numeric_local_sections(extract_dir, ordinal, language, chapter_first
         return False, {}
 
 
+
+_CHAPTER_LOCAL_RUN_RE = re.compile(
+    r"^(\d{1,2})\.(\d{1,2})\.?\s+([A-Za-z\u00c0-\u017f\u4e00-\u9fff].{2,70})$"
+)
+
+
+def _detect_chapter_local_sections(extract_dir, pages=None):
+    """(fire, info): 正文节头印章内单号 ``N. Title``、页眉印 ``C.N. Title`` 的体例。
+
+    Katok《Modern Theory of Dynamical Systems》实测：通用扫节器只认点分多分量
+    （``scan_skeleton._section_header_info`` 的 ``len(comps) >= 2``），于是本书
+    正文的 ``2. Hyperbolic sets for smooth maps`` 一律被拒，而页顶重复印刷的
+    ``16.2. Hyperbolic sets for smooth maps`` 被当成真节头 → 节锚点落在上一节
+    习题结束的页（p541/p558/…），§16.2 排到定理16.2.1 之后、§17.2 排在习题
+    17.1.1–4 之前。本节体例本有人工通道 ``chapter_local_sections``（见
+    ``build_structure.py`` 的 ``_chapter_local_sections_from_markdown``），
+    但 ``make_config`` 从不自动探测，故补此高质量指纹探测。
+
+    指纹（必须**整书全页**扫描，不抽样前若干页）：
+      * 页顶带（y < 150）反复出现 ``C.N. Title``（章号 + 章内节号）；
+      * 正文带（y >= 170）出现同 ``N``、同 ``Title`` 的 ``N. Title`` 节头；
+      * 正文页 <= 该页眉首现页（节头不晚于自己的页眉）。
+    要求至少 **2 章 × 每章 >= 2 节** 同时命中，避免单章孤例误触发。
+    跨 61 书全书普查：Katok 命中 21 章，其余书零命中；异常一律 ``(False, {})``。
+    """
+    try:
+        from lib.regexlib import SEC_LOCAL
+        from lib.section_titles import clean_title  # noqa: F401  (同源体例标题清洗)
+    except Exception:
+        return False, {}
+    hdr = {}
+    body = {}
+    pages = pages if pages is not None else sorted(
+        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+    for pg in pages:
+        try:
+            with open(pg, encoding='utf-8') as f:
+                data = json.load(f)
+            p = int(re.search(r'page_(\d+)\.json$', os.path.basename(pg)).group(1))
+        except Exception:
+            continue
+        for b in data.get('text', []):
+            txt = blk_text(b).strip() if isinstance(b, dict) else str(b).strip()
+            if not txt:
+                continue
+            poly = b.get('poly') if isinstance(b, dict) else None
+            y = (float(poly[1]) if isinstance(poly, (list, tuple))
+                 and len(poly) >= 8 and poly[1] is not None else None)
+            if y is None:
+                continue
+            m = _CHAPTER_LOCAL_RUN_RE.match(txt)
+            if m and y < 150:
+                hdr.setdefault((int(m.group(1)), int(m.group(2))),
+                               (p, re.sub(r'[^a-z0-9\u4e00-\u9fff]', '', m.group(3).lower())))
+            m = SEC_LOCAL.match(txt)
+            if m and y >= 170:
+                body.setdefault(int(m.group(1)), []).append(
+                    (p, re.sub(r'[^a-z0-9\u4e00-\u9fff]', '', m.group(2).lower())))
+
+    def _title_match(a, b):
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        return len(a) >= 8 and len(b) >= 8 and (a in b or b in a)
+
+    matched = {}
+    for (ch, n), (hp, ht) in hdr.items():
+        for bp, bt in body.get(n, []):
+            if abs(bp - hp) > 2 or bp > hp or not _title_match(ht, bt):
+                continue
+            matched.setdefault(ch, set()).add(n)
+            break
+    fire = sum(1 for ch, ns in matched.items() if len(ns) >= 2) >= 2
+    return fire, {"matched": {str(k): sorted(v) for k, v in matched.items()}}
+
+
+
 def _unnumbered_levels_from_recognized(extract_dir, letter_chapter=False):
     """无编号小节的**层级数**：取 `_recognized_sections.json` 中本段体例
     （正文=数字章 / 附录=字母章）所有章的 level 最大值。
@@ -2711,6 +2789,13 @@ def _build_config_dict(extract_dir, cfg_path, *, letter_chapter=False,
                   % (sd, len(_nl_info.get("good_parents", [])),
                      _nl_info.get("total_children", 0)))
     config["section_types"] = sd
+    if not is_appendix:
+        _cl_fire, _cl_info = _detect_chapter_local_sections(extract_dir, pages=pages)
+        if _cl_fire:
+            config["chapter_local_sections"] = True
+            print("[make_config] 检出章内单号节头体例（正文 N. Title + 页眉 C.N. Title）："
+                  "chapter_local_sections=true（命中 %d 章）"
+                  % len(_cl_info.get("matched", {})))
     if ordinal == ORDINAL_HUM:
         config["sections_global"] = True
     # 🔴 人工声明的结构开关回贴（见 _MANUAL_DECLARED_FLAGS 注释）：探测器

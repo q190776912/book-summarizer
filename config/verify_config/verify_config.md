@@ -17,6 +17,12 @@
 | `section_types` | `List[int]` | **逐层级**列表，从**章层级（元素 0）**排到最深的 `## §` 层级；每个元素 = 该层级 `## §` 标题携带的数字段数（ordinal depth），**不是**"章/节/小节"角色名：`1`=一级序标 `## §N`、`2`=二级序标 `## §N.M`、`3`=三级序标 `## §N.M.K`、`4`=四级序标 `## §N.M.K.L`、`5`=**字母标号子节**（Karlin/Arnold 体例原书印 `A. Title`，md 写 `### §A`，父节靠位置；Arnold 式附录的字母**节**也归此形态语境）、`0`=**无序号标**。深度由段数经 `SECTION_TYPE_DEPTH` 派生，**不单独配置**。**列表长度必须等于章节层级总数（章计入）**——单层级书是 `[0]`、章+无序号标小节的书是 `[0, 0]`（两个层级，**不能合并成一个**）。多数由 `primary_type` 自动反推（见 `ORDINAL_SECTION_TYPES`，标准书会 prepend 章前缀 `1`）；仅四级子小节 `1.1.1.1` 需显式覆盖 `section_types`。「章=1/节=2」只是**标准书**下这些段数的*典型称呼*，并非硬语义——一本书完全可以 `section_types: [1, 1, 1]` 或 `[0, 0]`（Silverman）。缺节闸门对含 `0` 的层级按「位置/数量」比对、绝不编造 `## §N`。 |
 | `sections_global` | `bool` | **全书全局单序标节号书**（Arnold《数学方法》：节印 `§12．变分法`，§1..§52 跨章连续、首分量**不是**章号）置 `true`。D 层通用路径据此豁免「token 首分量==章号」前缀要求（该要求对全局节号书毫无意义且必产幻影尾节），改为「契约节号 ∪ md 已写」交集验收；配合 `section_types` 含 role `5` 时校验裸字母子块（原书印 `A. 变分`，父节靠位置；md 写 `### §A`）。与 `chapter_local_sections` 正交（那是每章重起）。默认 `false`，标准 §C.S 书零影响。 |
 
+
+### `chapter_local_sections` 自动探测（2026-12-22）
+
+`chapter_local_sections` 原属「只能人工声明」的结构开关（`make_config --force` 仅从旧账回贴）。现新增**整书全页**指纹探测：页顶带（y<150）反复印 `C.N. Title`、正文带（y≥170）印同号同题的 `N. Title`，且正文页不晚于该页眉首现页；要求 >=2 章 × 每章 >=2 节同时命中（Katok 命中 20 章，跨 61 书其余零命中）。命中即写 `chapter_local_sections: true`，使 `build_structure` 走 `_chapter_local_sections_from_markdown` / `_find_chapter_local_section_page`，按正文节头定锚，不再把页眉当节头。其余章内重起体例仍可人工声明；探测异常一律 `(False, {})`，保守不动其它书。判据测试 `config/verify_config/tests/test_chapter_local_sections_detection.py`。
+
+
 🔴 **图号段数（`components`）现在 = Figure 组的 `depth`**，由该组的 `type` 经 `ORDINAL_DEPTH` 派生（`type:1`→段数1、`type:2`→2、`type:3`→3），**不再写独立的 `components` 字段**。三种体例：
 - `1` = **全局整数序列**（如 Kreyszig "Fig. 1" / "Fig. 23" … 全书连续编号到 ~270）。此类书 Figure 组用 `{"type":1,...}`，否则 "Fig. 23" 因只有 1 段被正则判为非图号，全部图沦为未命名。
 - `2` = 章.图（"Fig. 3.1"），**历史默认行为**（Figure 组 `type:2`）。

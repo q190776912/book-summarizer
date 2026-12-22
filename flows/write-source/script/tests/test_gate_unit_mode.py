@@ -233,8 +233,11 @@ class DraftBodyPrecheck(Base):
         """`tools/_selfcheck_unit.py` 的输出契约：DRAFT 态给 MARK/RESULT/BODY 三行。"""
         import subprocess
         tool = os.path.join(_ROOT, "tools", "_selfcheck_unit.py")
+        # sys.path 里可能混入 pathlib.Path 等非 str 项（全量 pytest 下由其它测试注入），
+        # os.pathsep.join 只收 str —— 统一转 str 并跳过空项，避免顺序依赖的 TypeError。
         env = dict(os.environ, PYTHONUTF8="1",
-                   PYTHONPATH=_ROOT + os.pathsep + os.pathsep.join(sys.path))
+                   PYTHONPATH=_ROOT + os.pathsep + os.pathsep.join(
+                       str(p) for p in sys.path if p))
         p = subprocess.run([sys.executable, tool,
                             os.path.join(self.units_dir, "0002_desc_D2.md")],
                            capture_output=True, text=True, encoding="utf-8", env=env)

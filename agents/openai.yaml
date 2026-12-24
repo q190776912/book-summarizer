@@ -1,0 +1,3 @@
+interface:
+  display_name: "book-summarizer"
+  short_description: "将 PDF 教材按章整理为含定义、定理、证明和例题的 Markdown 笔记"

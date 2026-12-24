@@ -1,6 +1,8 @@
 ---
 name: book-summarizer
 description: "Summarizes a textbook (local PDF or knowledge base) into chapter-by-chapter markdown notes: numbered definitions/theorems/examples, proof sketches, KaTeX. Language: CN book→CN only; EN book→CN+EN; other→original+CN+EN. HARD REQUIREMENTS: (0) never copy OCR formulas directly — correct+rewrite; (1) no mojibake; (2) include ALL labeled/bare-numbered items and examples; (3) bold inline labels, not ### headings. CN version annotates key terms with (English) from source text when available."
+metadata:
+  short-description: "将 PDF 教材按章整理为含定义、定理、证明和例题的 Markdown 笔记"
 ---
 
 # Book Summarizer

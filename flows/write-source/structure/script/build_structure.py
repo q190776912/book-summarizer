@@ -95,6 +95,7 @@ from verify_config import (ORDINAL_TWO_LEVEL,
                               ORDINAL_SINGLE, ORDINAL_VAKIL,
                               ORDINAL_THREE_LEVEL,
                               ORDINAL_HUM, ORDINAL_APP, ORDINAL_APP2,
+                              ORDINAL_ALNUM,
                               LABEL_TO_TYPE as _SHARED_LABEL_TO_TYPE,
                               ConfigLoader, ConfigError, BookConfig)
 import chapter_map
@@ -231,6 +232,12 @@ def _section_of_key(key, ordinal, chapter_first=True, chapter_local=False,
         if _lm.group(3) is None:
             return None
         return "%s.%s" % (_lm.group(1).upper(), _lm.group(2))
+    # 🔴 数字+字母章位条目（type 19，Hatcher Additional Topics）：`1A.1` → 小节 `1.A`
+    # （章号 . 大写字母）。必须**先于** nums 兜底——`re.findall(r'\d+', '1A.1')`
+    # 只见 (1,1) 会把附加专题条目错挂到同号的数字小节 `1.1`。
+    _am = re.match(r'^(\d{1,2})([A-Z])\s*[.\-·]\s*(\d+)', k)
+    if _am and chapter_first:
+        return "%s.%s" % (_am.group(1), _am.group(2))
     nums = re.findall(r"\d+", k)
     if len(nums) >= 2:
         if chapter_first:
@@ -642,7 +649,9 @@ def _item_pos(ext, it, page_dir=None):
         s = blk_text(b).strip()
         if not s:
             continue
-        sl = re.sub(r"\s+", " ", s.lower())
+        # OCR 条头前粘连单字符噪声（Hatcher 实测 `I Corollary 1.16.`）：剥掉后
+        # 再与 key 比，否则 _item_pos 返回 y=-1 → _item_anchor 回退 ±1 页误锚。
+        sl = re.sub(r"\s+", " ", re.sub(r"^[Il|]{1,2}\s+", "", s).lower())
         poly = b.get("poly") or []
         y = poly[1] if len(poly) >= 8 else 0
         # 边界感知：序标后必须跟非数字（空格/字母/标点），避免 "1.2.1" 误命中
@@ -699,7 +708,9 @@ def _item_pos(ext, it, page_dir=None):
             s = blk_text(b).strip()
             if not s:
                 continue
-            sl = re.sub(r"\s+", " ", s.lower())
+            # OCR 条头前粘连单字符噪声（Hatcher 实测 `I Corollary 1.16.`）：剥掉后
+            # 再与 key 比，否则 _item_pos 返回 y=-1 → _item_anchor 回退 ±1 页误锚。
+            sl = re.sub(r"\s+", " ", re.sub(r"^[Il|]{1,2}\s+", "", s).lower())
             for _pat, _alias in _nf_specs:
                 _mm = _pat.match(sl)
                 if _mm and SequenceMatcher(None, _mm.group(1), _alias).ratio() >= 0.75:
@@ -1499,6 +1510,9 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
                                  section_scoped=book.section_scoped,
                                  extra_labels=extra,
                                  bare_results=getattr(book, 'bare_results', False),
+                                 alnum_items=any(
+                                     getattr(g, 'type', None) == ORDINAL_ALNUM
+                                     for g in (getattr(book, 'ordinal', []) or [])),
                                  restart_per_section=(
                                      set(_en2_rst), list(sec_windows or []))
                                  if _en2_rst else None)
@@ -2148,6 +2162,9 @@ def build_chapter(ext, ch, start, end, book, cm, manual=None):
     language = book.language
     mode = scan_skeleton._mode_for_ordinal(ordinal, language)
     section_depths = getattr(book, 'section_depths', None) or None
+    # 数字+字母章位小节（`1.A` 型）：仅当本书 ordinal 含 type 19 组时启用
+    _alnum_sec = any(getattr(g, 'type', None) == ORDINAL_ALNUM
+                     for g in (getattr(book, 'ordinal', []) or []))
     # Multi-volume: resolve correct page file directory for this chapter
     page_dir = _resolve_page_dir(ext, ch)
 
@@ -2180,7 +2197,8 @@ def build_chapter(ext, ch, start, end, book, cm, manual=None):
                                       book, 'chapter_local_numbering', False),
                                   language=getattr(book, 'language', 'cn'),
                                   section_whitelist=_wl_scan,
-                                  letter_sections=getattr(book, 'letter_sections', False))
+                                  letter_sections=getattr(book, 'letter_sections', False),
+                                  alnum_sections=_alnum_sec)
     # 🔴 章边界尾带（判定与裁剪见 `chapter_boundary`，Etingof 表示论实测
     # 2026-09-27）：上一章的收尾常印在本章起始页的**章标题之上**，章图只到「页」
     # 的粒度 ⇒ 整页归本章时，上一章**整节 + 其编号项**从全书消失（实测丢 §2.10
@@ -2236,7 +2254,8 @@ def build_chapter(ext, ch, start, end, book, cm, manual=None):
                         book, 'chapter_local_numbering', False),
                     language=getattr(book, 'language', 'cn'),
                     section_whitelist=_wl_scan,
-                    letter_sections=getattr(book, 'letter_sections', False))
+                    letter_sections=getattr(book, 'letter_sections', False),
+                                  alnum_sections=_alnum_sec)
             if _ex_region_page is not None:
                 _tr = [r for r in _tr
                        if not (r[1] == "SEC"
@@ -3089,7 +3108,15 @@ def build_chapter(ext, ch, start, end, book, cm, manual=None):
             num, getattr(book, 'chapter_local_numbering', False),
             chapter_scoped=(getattr(book, 'exercise_chapter_scoped', False)
                             or getattr(book, 'chapter_scoped_items', False)))
-        _place(node, sec_key, p)
+        if sec_pos:
+            # 无序号标书：练习同样按 (page, y) 归节（同页节头之前的练习属
+            # 上一节 —— 如 Hatcher 附录 p538 顶部习题在 U2 节头 y=1296 之上）。
+            _epos = _item_pos(ext, {"key": num, "text": title,
+                                    "type": "exercise", "page": p},
+                              page_dir=page_dir)
+            _place(node, sec_key, p, pos=_epos)
+        else:
+            _place(node, sec_key, p)
 
     # 6) 章节内子节点排序（2026-08-29 y 感知版 → 2026-09-26 Kreyszig 根治）：
     #    「条目 vs 节头/习题块」仍按源页锚定 y 交错（Koopman Remark 5.5 语义

@@ -30,6 +30,7 @@ from data.book_structure.book_structure import BookStructure
 from key_parse import keys_in_md, _first_num
 from verify_config import (ORDINAL_TWO_LEVEL, ORDINAL_THREE_LEVEL,
                            ORDINAL_HUM, ORDINAL_APP, ORDINAL_APP2,
+                           ORDINAL_ALNUM,
                            _canon_label,
                            TYPE_TO_LABEL_CN as TYPE_TO_LABEL)
 # TYPE_TO_LABEL 单源自 config/verify_config（类型词表单一来源），此处不再手抄。
@@ -234,6 +235,26 @@ def read_structure_items(ext_dir, ch, primary_type=None):
                 })
                 continue
             else:
+                # ORDINAL_ALNUM（type 19，Hatcher Additional Topics 体例）：
+                # 条目键形 `命题1A.1`（章号+紧贴大写字母.条目号）。通用数字分支
+                # `\d+(?:[.-]\d+)+` 在 `1B.1` 的字母处断开、只能抓到首段 `1`，
+                # 塌成 `例1`，与 md 侧键 `例1B.1` 永不交集 → 整章双重误报
+                # （TRULY MISSING + EXTRA-ENTRY）。此处显式按 alnum 形态还原，
+                # 与 key_parse 的 md 侧键 1:1 对齐。
+                _alnum_m = re.search(
+                    r'(\d{1,2})([A-Za-z])[.\-．·－–](\d{1,3})', raw)
+                if _alnum_m:
+                    _canon = (TYPE_TO_LABEL.get(n.type, 'uncat')
+                              + f"{int(_alnum_m.group(1))}"
+                              + _alnum_m.group(2).upper()
+                              + f".{int(_alnum_m.group(3))}")
+                    items.append({
+                        'key': _canon,
+                        'label': TYPE_TO_LABEL.get(n.type, 'uncat'),
+                        'page': n.page_start,
+                        'text': n.name,
+                    })
+                    continue
                 m = re.search(r'\d+(?:[.\-．·－–]\d+)+', raw)
                 if not m:
                     m = re.search(r'\d+', raw)

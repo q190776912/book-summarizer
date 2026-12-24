@@ -49,6 +49,18 @@ EN_LABELS = ["Definition", "Theorem", "Lemma", "Proposition", "Corollary", "Exam
 # "Theorem 7.l" (letter l instead of digit 1).  Without this, those items are
 # silently dropped from the contract while scan_raw_items still catches them,
 # which surfaces as false "missing_items" in the completeness gate.
+# 🔴 数字+字母章位条目（ORDINAL_ALNUM = 19，Hatcher Additional Topics 体例）：
+#   `Proposition 1A.1 …` / `Lemma 1B.3 …`（章号+紧贴大写字母, 点, 条目号）。
+# 单独的通道（alnum_items=True 且非 single 才跑）：主干 EN_LAB_RE 的 EN_OCR_NUM
+# 不含大写字母 A，会把 `Proposition 1A.1` 截成 `Proposition 1`；这里整条正确切
+# 出 (tag 1, 字母 A, 序号 1)，key = `<label> 1A.1`，由 build_structure 规范成
+# `命题1A.1`。字母严格大写（(?-i:[A-Z])），末位 `(?!\d)(?!SEP\d)` 拒绝更深编号，
+# 与 type 1/2/3/8/13/14 的形态天然互斥。
+ALNUM_LAB_RE = re.compile(
+    r'\b(' + '|'.join(EN_LABELS) + r')\b\s*(?:\([^)]*\))?\s*'
+    r'(\d{1,2})((?-i:[A-Z]))' + SEP_TIGHT + r'(\d+)(?!\d)(?!' + SEP_TIGHT + r'\d)',
+    re.IGNORECASE)
+
 OCR_DIGIT = {'O': 0, 'o': 0, 'Q': 0, 'D': 0, '0': 0,
              'I': 1, 'l': 1, 'i': 1, '1': 1,
              'Z': 2, 'z': 2, '2': 2,
@@ -340,7 +352,7 @@ def _formula_slot_subject(txt, mend, blk, formulas):
 
 def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped=False,
                      single=False, extra_labels=None, restart_per_section=None,
-                     bare_results=False):
+                     bare_results=False, alnum_items=False):
     """Extract English item headings from OCR pages.
 
     ``single``: when True (single-level EN books, e.g. Silverman's "A Friendly
@@ -473,14 +485,26 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
                 label = m.group(1)
                 if label == "Example" and not want_examples:
                     continue
+                # 数字+字母章位条目（type 19）走下方专用通道 ALNUM_LAB_RE：主干
+                # 正则的 EN_OCR_NUM 不含大写字母，只截出 `1`（幻影键 `命题1`）。
+                # 号后紧跟「大写字母 + 分隔符 + 数字」即让位，避免同页重复。
+                if (alnum_items and not single and m.group(3) is None
+                        and re.match(r'^[A-Z]' + SEP_TIGHT + r'\d',
+                                     txt[m.end(2):m.end(2) + 4] or '')):
+                    continue
                 # Heading vs prose reference: a real entry heading starts the
                 # text block (e.g. "THEOREM 8.4. Let k >= 2."); a cross-reference
                 # like "by Lemma 11.26" / "satisfy Theorem 11.1" sits mid-block.
                 # Skip mid-block matches to avoid false-positive phantom items
                 # (Apostol prints headings in UPPERCASE / OCR-mangled case, so
                 # IGNORECASE is needed above, but it also widens prose capture).
-                if txt[:m.start()].strip():
-                    continue
+                _lead = txt[:m.start()].strip()
+                if _lead:
+                    # OCR 把条头前的装饰符（Hatcher 实测：条头前粘连单个 `I`/`l`/`|`）
+                    # 一并读进块首。只放行 alnum_items（type 19）书上的单个该类噪声符，
+                    # 其余书 / 其余前缀一律照旧拒绝（真条头须块首起）。
+                    if not (alnum_items and re.fullmatch(r'[Il|]{1,2}', _lead)):
+                        continue
                 # 🔴 标题粘连回退（Rosen §1.3/§1.5 例9 实测）：单级模式下
                 # EN_OCR_NUM 贪婪吞进标题首词字母（"EXAMPLE 9Determine" → 组
                 # "9Dete"；"EXAMPLE 9Translate" → "9T"+"ranslate"），旧守卫链
@@ -520,7 +544,12 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
                 # guard it fabricates a phantom item.
                 _after = txt[_mend:_mend + 1]
                 if _after and _after in ")]},;:":
-                    continue
+                    # Hatcher 体例 `Example 1.1: Linear Homotopies.`：号后冒号 + 空白
+                    # + 大写字起头 = 条头（带题名的例子）；冒号后小写/无空格仍按
+                    # 引用闭合符拒（保 do Carmo 等既有判定）。
+                    if not (_after == ":" and
+                            re.match(r":\s+[A-Z]", txt[_mend:_mend + 4] or "")):
+                        continue
                 # 🔴 同族换行残片守卫（Lee《Introduction to Smooth Manifolds》2e
                 # ch16/ch22 实测）：OCR 把提示句的换行尾巴独立成块——"…[Hint: use
                 # the result of / Problem 16-12.]"、"(… by Problem 22-24.)"——块首
@@ -701,6 +730,29 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
                 snippet = txt[max(0, m.start() - 5):_mend + 90].replace("\n", " ")
                 items.append({"key": key, "label": label,
                               "page": p, "text": snippet})
+            # 数字+字母章位条目通道（type 19，见 ALNUM_LAB_RE 注释）。
+            if alnum_items and not single:
+                for m in ALNUM_LAB_RE.finditer(txt):
+                    _lead = txt[:m.start()].strip()
+                    if _lead and not re.fullmatch(r'[Il|]{1,2}', _lead):
+                        continue                      # 条头须在块首（容许前置单字符 OCR 噪声）
+                    
+                    label = _resolve_label(m.group(1), lab_labels)
+                    if label is None or (label == "Example" and not want_examples):
+                        continue
+                    n1 = _ocr_int(m.group(2))
+                    n2 = _ocr_int(m.group(4))
+                    if n1 is None or n2 is None:
+                        continue
+                    L = m.group(3)
+                    key = f"{label} {n1}{L}.{n2}"
+                    _nkey = re.sub(r'\s+', ' ', key).lower()
+                    if _nkey in seen_keys:
+                        continue
+                    seen_keys.add(_nkey)
+                    snippet = txt[max(0, m.start() - 5):m.end() + 90].replace("\n", " ")
+                    items.append({"key": key, "label": label,
+                                  "page": p, "text": snippet})
             # 🔴 乱码全大写标签兜底（判据见 EN_LAB_RE_CAPS_GARBLE 定义处）。
             # 主干 `lab_re` 跑完后单独一趟：只认「全大写词 + 紧随编号」，再把该词
             # 过 `_resolve_label`（阈值 2）；散文守卫与单调游标与主干同款，故不会

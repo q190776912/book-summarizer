@@ -42,8 +42,9 @@ _boot.setup()
 from lib.regexlib import SEP_TIGHT, SEP_SPLIT_RE
 from key_parse import COMBINED_LABEL_KINDS, normkey
 from verify_config import (
-    ORDINAL_APP, ORDINAL_APP2, ORDINAL_CODES, ORDINAL_DEPTH, ORDINAL_NAME,
-    ORDINAL_VAKIL, ORDINAL_HUM, _canon_label, SCOPE_BOOK, SCOPE_CHAPTER, SCOPE_SECTION,
+    ORDINAL_APP, ORDINAL_APP2, ORDINAL_ALNUM, ORDINAL_CODES, ORDINAL_DEPTH,
+    ORDINAL_NAME, ORDINAL_VAKIL, ORDINAL_HUM, _canon_label,
+    SCOPE_BOOK, SCOPE_CHAPTER, SCOPE_SECTION,
 )
 
 # ---------------------------------------------------------------------------
@@ -460,7 +461,11 @@ _SUFFIX_RE = r'(?:\s*([a-z]+)|(\*(?=\*\*)))?'
 #     ``Exercise 2.3``。刻意**不允许分隔符与字母之间有空格**，故
 #     ``Definition 1.1. Some text`` 这类「句点 + 空格」的普通句子不受影响。
 _TAIL_GUARD = (r'(?!\d)(?!\s*' + SEP_TIGHT + r'\s*\d+)'
-               r'(?!' + SEP_TIGHT + r'[A-Za-z])')
+               r'(?!' + SEP_TIGHT + r'[A-Za-z])'
+               # 🔴 数字+字母章位（type 19 `1A.1`）护栏：号后紧跟「字母 + 分隔符 + 数字」
+               # 即本 token 是 alnum 体例的条目号，不是单级/两级/三级数字条目的尾巴
+               # （旧 guard 不看它 → `**Proposition 1A.1**` 被 type 1 截成 `命题1`）。
+               r'(?![A-Za-z]' + SEP_TIGHT + r'\d)')
 _LEAD_GUARD = (r'(?<!\d' + SEP_TIGHT + r')'
                r'(?<!(?<![A-Za-z])[A-Za-z]' + SEP_TIGHT + r')')
 
@@ -912,6 +917,82 @@ class OrdinalApp2(OrdinalStyle):
 
 
 # ---------------------------------------------------------------------------
+# Type 19 —— alnum（数字+字母章位两段，``Label 1A.1`` → 键 ``<规范标签>1A.1``）
+# ---------------------------------------------------------------------------
+# 体例（Hatcher《Algebraic Topology》"Additional Topics" 本章补充专题）:
+#   小节标题 ``1.A Graphs and Free Groups``（章号 + 点 + 单个大写字母）;
+#   条目头 ``Proposition 1A.1. …`` / ``Lemma 1B.3. …`` —— 章号与字母**紧贴**作首
+#   分量，后跟 ``.`` + 该字母节内从 1 重排的条目号。
+#   与既有码**严格不重合**（每一类都靠形态互斥）:
+#     * type 1  `Theorem 1`     —— 单段纯数字;
+#     * type 2  `Theorem 1.2`   —— 数字 . 数字（无字母）;
+#     * type 3  `Theorem 1.2.3` —— 三段数字;
+#     * type 8  `Exercise 2.3.A`—— 数字 . 数字 . 字母（字母在**第三段**）;
+#     * type 13 ``Definition A.1.1`` —— 字母起头（无前导数字）;
+#     * type 14 ``Theorem B.2``      —— 字母起头 + 一段数字;
+#     * 本码    `Proposition 1A.1`  —— **数字+字母紧贴**作首段（``\d{1,2}[A-Z]``），
+#       后跟一段数字；须带标签（裸 ``1A.1`` 与公式号/图号同形，刻意不收）。
+#   🔴 字母必须是大写（``(?-i:[A-Z])``）：小写尾缀 ``1a.1`` 属他类/散文，不得误入；
+#   `_LEAD_GUARD` 保证不被 ``3.1A.2`` 之类更长的首段尾巴截获；
+#   `_TAIL_GUARD`（已加 ``(?![A-Za-z]SEP\d)``）反向保证 ``1A.1`` 不被 type 1/2/3
+#   截成 ``1`` / ``1A`` —— 两个方向都靠共享护栏，不靠匹配顺序。
+_ALNUM_LETTER = r'((?-i:[A-Z]))'
+_ALNUM_SEG = (r'(\d{1,2})' + _ALNUM_LETTER + SEP_TIGHT + r'(\d+)')
+
+# 🔴 只收**标签在前**形态（``Proposition 1A.1``）：序标在前 ``1A.1 Proposition``
+# 与 type 14 的「字母章位 + 数字 + 标签」分支（``A.1 Proposition``）在正则上
+# 天然同形（前者的首字母 A 会被后者从字符串内部截获），保持单一方向即物理上
+# 无重合；Hatcher 体例也只印标签在前。
+_ENTRY_RE_ALNUM = re.compile(
+    r'\*\*(' + _LABEL_ALT + r')' + _APP_PLURAL + r'\s*' + _ALNUM_SEG
+    + _TAIL_GUARD,
+    re.IGNORECASE)
+
+_PAGE_RE_ALNUM = re.compile(
+    r'(' + _LABEL_ALT + r')' + _APP_PLURAL + r'\s*' + _ALNUM_SEG
+    + _TAIL_GUARD,
+    re.IGNORECASE)
+
+
+def _alnum_key_to_tuple(key):
+    """type 19 规范键 → ``(章号, 字母序号, 条目号)``（``命题1A.1`` → ``(1, 1, 1)``）。
+
+    字母按 A→1 折序号参与重置判定（同 ``_app_key_to_tuple`` / ``_hum_key_to_tuple``），
+    否则字母被 ``re.findall(r'\\d+')`` 丢掉、``1A.1`` 与 ``1B.1`` 塌成同一号，
+    scope 误判。"""
+    m = re.search(r'(\d{1,2})([A-Z])' + SEP_TIGHT + r'(\d+)', key or '')
+    if not m:
+        return None
+    return (int(m.group(1)), ord(m.group(2)) - ord('A') + 1, int(m.group(3)))
+
+
+class OrdinalAlnum(OrdinalStyle):
+    r"""数字+字母章位两段（ORDINAL_ALNUM = 19）：``Label 1A.1`` → 键 ``命题1A.1``。
+
+    md 条头形如 ``**Proposition 1A.1**`` / ``**Lemma 1B.3**``。规范键 = 规范中文标签
+    + 数字章号 + 大写字母章位 + ``.`` + 条目号（``命题1A.1``）；也接受序标在前的
+    ``**1A.1 Proposition**``（归一为同一键）。
+    """
+    code = ORDINAL_ALNUM
+    depth = ORDINAL_DEPTH[ORDINAL_ALNUM]
+    name = ORDINAL_NAME[ORDINAL_ALNUM]
+    entry_re = _ENTRY_RE_ALNUM
+    page_entry_re = _PAGE_RE_ALNUM
+
+    prose_re = None
+    _key_to_tuple = staticmethod(_alnum_key_to_tuple)
+
+    def extract(self, text):
+        m = self.match_entry(text)
+        if not m:
+            return None
+        return self.canon_key(m.group(1), m.group(2), m.group(3), m.group(4))
+
+    def canon_key(self, label, digits, letter, num):
+        return f"{_canon_label(label)}{digits}{letter.upper()}.{num}"
+
+
+# ---------------------------------------------------------------------------
 # Type 12 —— hum（Humphreys：label + 单字母序标，label 可在字母前后）
 # ---------------------------------------------------------------------------
 # 真实体例（Humphreys GTM 9《Introduction to Lie Algebras》）：条目头印
@@ -992,7 +1073,7 @@ class OrdinalHum(OrdinalStyle):
 __all__ = [
     'OrdinalStyle', 'OrdinalUnnumbered', 'OrdinalSingle',
     'OrdinalTwoLevelCN', 'OrdinalThreeLevelCN', 'OrdinalVakil',
-    'OrdinalApp', 'OrdinalApp2', 'OrdinalHum',
+    'OrdinalApp', 'OrdinalApp2', 'OrdinalAlnum', 'OrdinalHum',
     'normalize_ordinal',
     'OrdinalProfile', 'ORDINAL_UNNUMBERED',
 ]

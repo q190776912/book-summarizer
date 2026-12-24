@@ -176,12 +176,25 @@ ORDINAL_APP2 = 14             # APPENDIX LETTER-CHAPTER two-level (附录字母�
                               #   键解析分支保留两段宽容仅供历史 config 兼容。
                               #   （A/B/C…，可含 C/D/M 等与罗马字符同形的字母），
                               #   二者正则不可混用，故独立成码。
-ORDINAL_CODES = (0, 1, 2, 3, 8, 12, 13, 14)
+ORDINAL_ALNUM = 19           # DIGIT+LETTER CHAPTER-POSITION two-level（数字加字母章位两段）.
+                              #   章位是「连写数字 + 单个大写字母」（如 `1A` / `2B`），
+                              #   条目形如 `Proposition 1A.1` / `Theorem 2B.3` /
+                              #   `Lemma 1B.4`（Hatcher《Algebraic Topology》Additional
+                              #   Topics 体例：附加专题小节 `1.A Graphs and Free Groups`
+                              #   / `1.B …`，其条目编号是「章号+字母.序号」、每字母节从 1
+                              #   重排）。与既有码严格不重合：
+                              #     * type 2  `1.2`      —— 数字点数字（无字母）;
+                              #     * type 14 `A.1`      —— 字母起头、无前导数字;
+                              #     * type 3  `1.2.3`    —— 三段数字;
+                              #     * type 8  `2.3.A`    —— 数字点数字点字母;
+                              #     * 本码    `1A.1`     —— 数字+字母**紧贴**作首分量。
+                              #   段数 = 2（章位段 + 条目号段），depth=2。
+ORDINAL_CODES = (0, 1, 2, 3, 8, 12, 13, 14, 19)
 ORDINAL_NAME = {
     0: 'unnumbered',
     1: 'single', 2: 'two_level', 3: 'three_level',
     8: 'vakil',
-    12: 'hum', 13: 'app', 14: 'app2',
+    12: 'hum', 13: 'app', 14: 'app2', 19: 'alnum',
 }
 # Numbering depth (numeric components) per ordinal code.
 # 🔴 唯一真源在 `lib.numbering`：此处只做再导出，禁止就地改
@@ -194,10 +207,10 @@ from data.book_structure.book_structure import (  # noqa: E402
     prime_chapter_kinds)
 # Structural style per ordinal code (None = common depth-driven parsing).
 ORDINAL_STRUCTURE = {0: None, 1: None, 2: None, 3: None, 8: None,
-                     12: None, 13: None, 14: None}
+                     12: None, 13: None, 14: None, 19: None}
 # Default language per ordinal code (common CN families -> cn, EN families -> en).
 ORDINAL_LANGUAGE_DEFAULT = {0: 'cn', 1: 'cn', 2: 'cn', 3: 'cn', 8: 'en',
-                            12: 'en', 13: 'en', 14: 'en'}
+                            12: 'en', 13: 'en', 14: 'en', 19: 'en'}
 # Back-compat: legacy STRING ordinal values -> int code (with a warning).
 _LEGACY_ORDINAL_STR = {
     'single': 1, 'two_level': 2, 'two-level': 2, 'three_level': 3, 'three-level': 3,
@@ -345,6 +358,10 @@ ORDINAL_SECTION_TYPES = {
     # Humphreys GTM 9：章=文件一级、节=全书全局单序标 §1..§27（原书印裸
     # "9. Axiomatics" 无 § 前缀）、小节 N.M 不作契约层级（条目键内嵌小节定位）。
     12: [1, 1],
+    # ORDINAL_ALNUM（19）：数字+字母章位两段（Hatcher Additional Topics）。
+    # 正文小节仍按 `1.2` 编号两级（section_types [1, 2]）；alnum 只描述条目
+    # 编号形态，与节层级正交 → 沿用常规两级默认。
+    19: [1, 2],
 }
 
 # --- formula sequence-label (Q-LAYER) config ------------------------------

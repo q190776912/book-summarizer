@@ -49,7 +49,12 @@ ORDINAL_DEPTH = {0: 0, 1: 1, 2: 2, 3: 3, 8: 3, 12: 1,
                  13: 3,
                  # 14 = ORDINAL_APP2：附录字母章号两段体例 `Label B.N`（Lee ISM
                  # 附录实测：条目/练习均无节段），章位字母 + 1 个数字段。
-                 14: 2}
+                 14: 2,
+                 # 19 = ORDINAL_ALNUM：数字+字母章位两段体例 `Label 1A.1`
+                 # （Hatcher《Algebraic Topology》Additional Topics：章号+字母
+                 # 连写作首分量 `1A`，后跟 `.` + 条目号；与 13/14 一样首分量是
+                 # 字母族但此处为「数字+字母」）。段数同样是 2。
+                 19: 2}
 
 
 class OrdinalDepthError(KeyError):

@@ -1491,10 +1491,48 @@ def _merge_bare_num_head(ln, bi, blocks):
     return f"{ln} {nxt}"
 
 
+# 🔴 数字+字母章位小节（Hatcher《Algebraic Topology》Additional Topics 体例）：
+#   `1.A Graphs and Free Groups` / `2.B Classical Applications`（章号 . 单大写字母
+#   + 空白 + Title）。与数字 N.M 小节**并存**（不同于 letter_sections 的 Axler 体例
+#   会抑制数字小节）；只在 `alnum_sections=True`（本书 ordinal 含 type 19 时由
+#   build_structure 传入）启用，其余书零影响。
+#   与 SEC_2 形态互斥：SEC_2 在可选点号后要求空白/字母数字标题，`1.A` 的点号后
+#   紧跟字母 —— 旧正则整体失配，故这里独立成路、不会与数字小节抢行。
+_ALNUM_SEC_RE = re.compile(r'^([0-9Il]{1,2})\.([A-Z])\s+(.{3,72})$')
+
+
+def _alnum_section_info(ln, ch):
+    """`1.A Title` 型小节头 → ``("1.A", title)``；不合格返回 None。"""
+    m = _ALNUM_SEC_RE.match(ln or '')
+    if not m:
+        return None
+    # OCR 常把章号 1 读成 I/l（Hatcher p96 实测 `I.B K(G,1) Spaces…`）：
+    # 首分量归一 I/l→1 后再与当前章号比对。
+    _first = m.group(1).replace('I', '1').replace('l', '1')
+    if not _first.isdigit():
+        return None
+    try:
+        if int(_first) != int(ch):
+            return None
+    except (TypeError, ValueError):
+        return None
+    title = m.group(3).strip()
+    if not title or not re.search(r'[A-Za-z]', title):
+        return None
+    if title[-1] in '.,;:，；：':
+        return None
+    if not (title[0].isupper() or title[0].isdigit() or title[0] in '(['):
+        return None
+    if re.match(r'^(Definition|Theorem|Lemma|Proposition|Corollary|Example|'
+                r'Exercise)s?\b', title):
+        return None
+    return ("%s.%s" % (_first, m.group(2)), title)
+
+
 def scan(extract_dir, ch, start, end, mode, section_depths=None, chapter_first=None,
          exercise_headings=None, plain_sec_heads=False, sections_global=None,
          local_num_sec=False, chapter_local_numbering=False, section_whitelist=None,
-         language='cn', letter_sections=False):
+         language='cn', letter_sections=False, alnum_sections=False):
     rows = []
     # 目录真值小节号（agent 依 TOC 写出的 `_section_whitelist.json` 本章清单，
     # 归一为 "N.M" 字符串集合）。仅用于「闩锁内真节头放行」判据（见下方
@@ -1716,6 +1754,17 @@ def scan(extract_dir, ch, start, end, mode, section_depths=None, chapter_first=N
             # 之后不再有正文——闩锁激活后跳过 universal 节检测（习题长句
             # "3.11 Two cards..." 会被 universal 检测误判为真节头并错误解除闩锁）。
             if depths_set is not None and not letter_sections and not (sticky_exer and in_exercise):
+                # 数字+字母章位小节（`1.A Title`）：先于数字小节检测试一手；命中即
+                # 发 SEC 并解除习题闩锁（附加专题小节前常紧跟上一节的 Exercises）。
+                if alnum_sections:
+                    _ainf = _alnum_section_info(ln, ch)
+                    if _ainf is not None:
+                        rows.append((p, 'SEC', _ainf[0], _ainf[1], ln_y))
+                        _sec_emitted.add(_ainf[0])
+                        cur_exer_sec = _ainf[0]
+                        in_exercise = False
+                        last_exer_num = 0
+                        continue
                 # chapter_local_numbering：两分量均章内（`4.2` 首分量≠章号），
                 # 关闭 `== ch` 守卫；并放行标题内全角逗号（见函数 docstring）。
                 # 🔴 该模式的「序位豁免」由**闩锁状态**给出（旧版直接设 None ⇒

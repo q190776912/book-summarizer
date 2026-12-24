@@ -43,7 +43,7 @@ from lib.regexlib import (
 from verify_config import (
     ORDINAL_TWO_LEVEL,
     ORDINAL_THREE_LEVEL, ORDINAL_SINGLE,
-    ORDINAL_HUM, ORDINAL_APP, ORDINAL_APP2,
+    ORDINAL_HUM, ORDINAL_APP, ORDINAL_APP2, ORDINAL_ALNUM,
     GroupConfig, _LABEL_CANON, EN_LABEL_KINDS,
     _canon_label,
 )
@@ -254,12 +254,14 @@ ENTRY_RE_EN_SINGLE_C = re.compile(
 ROSS_LAB = '|'.join(COMBINED_LABEL_KINDS)
 _SEP_CHARS = SEP_TIGHT[1:-1]      # 类内字符集（已转义）：.\-–·/．－〜
 ENTRY_RE_ROSS_LETTER_C = re.compile(
-    r'\*\*(' + ROSS_LAB + r')\s*(\d{1,2})\s*([A-Za-z])\b', re.IGNORECASE)
+    r'\*\*(' + ROSS_LAB + r')\s*(\d{1,2})\s*([A-Za-z])\b'
+    r'(?!' + SEP_TIGHT + r'\d)', re.IGNORECASE)
 ENTRY_RE_ROSS_SINGLE_C = re.compile(
     r'\*\*(' + ROSS_LAB + r')\s*(\d{1,2})(?![\d' + _SEP_CHARS + r'A-Za-z])',
     re.IGNORECASE)
 PROSE_RE_ROSS_LETTER = re.compile(
-    r'(?<![A-Za-z0-9])(' + ROSS_LAB + r')(?![A-Za-z])\s*(\d{1,2})\s*([A-Za-z])(?![A-Za-z0-9])')
+    r'(?<![A-Za-z0-9])(' + ROSS_LAB + r')(?![A-Za-z])\s*(\d{1,2})\s*([A-Za-z])'
+    r'(?![A-Za-z0-9])(?!' + SEP_TIGHT + r'\d)')
 PROSE_RE_ROSS_SINGLE = re.compile(
     r'(?<![A-Za-z0-9])(' + ROSS_LAB + r')(?![A-Za-z])\s*(\d{1,2})(?![' + _SEP_CHARS + r'\dA-Za-z])')
 
@@ -359,6 +361,19 @@ PROSE_RE_APP2_C = re.compile(
     r'\s*([A-Za-z])' + SEP_TIGHT + r'(\d+)(?!' + SEP_TIGHT + r'\d)',
     re.IGNORECASE)
 
+
+
+# --- ORDINAL_ALNUM (type 19): digit+letter chapter-position two-level ---------
+# Entry ``Proposition 1A.1`` -> key ``命题1A.1``.  Letters must be uppercase
+# ((?-i:[A-Z])); trailing guards reject deeper numbers (1A.1.2) / lead digits.
+ENTRY_RE_ALNUM_C = re.compile(
+    r'\*\*(' + '|'.join(COMBINED_LABEL_KINDS) + r')\s*(\d{1,2})'
+    r'((?-i:[A-Z]))' + SEP_TIGHT + r'(\d+)(?!\d)(?!' + SEP_TIGHT + r'\d)',
+    re.IGNORECASE)
+PROSE_RE_ALNUM_C = re.compile(
+    r'(?<![A-Za-z0-9])(' + '|'.join(COMBINED_LABEL_KINDS) + r')(?![A-Za-z])'
+    r'\s*(\d{1,2})((?-i:[A-Z]))' + SEP_TIGHT + r'(\d+)(?!\d)(?!' + SEP_TIGHT + r'\d)',
+    re.IGNORECASE)
 
 
 # _canon_label is imported from config (see import above) — single source
@@ -641,6 +656,18 @@ def keys_in_md(path, ordinal=ORDINAL_THREE_LEVEL, groups=None,
                     if not _is_foreign_chapter_ref(line, m.start(), m.end(), chapter):
                         allk.add(f"{_canon_label(m.group(1))}{m.group(2).upper()}"
                                  f".{m.group(3)}")
+            elif t == ORDINAL_ALNUM:
+                # 数字+字母章位两段（type 19，Hatcher Additional Topics 体例）：
+                # `**Proposition 1A.1**` -> `命题1A.1`。
+                for m in ENTRY_RE_ALNUM_C.finditer(line):
+                    key = (f"{_canon_label(m.group(1))}{m.group(2)}"
+                           f"{m.group(3).upper()}.{m.group(4)}")
+                    entries.add(key); allk.add(key)
+                for m in _prose_ms(PROSE_RE_ALNUM_C, line):
+                    if _is_foreign_chapter_ref(line, m.start(), m.end(), chapter):
+                        continue
+                    allk.add(f"{_canon_label(m.group(1))}{m.group(2)}"
+                             f"{m.group(3).upper()}.{m.group(4)}")
             elif t == ORDINAL_HUM:
                 for m in ENTRY_RE_HUM.finditer(line):
                     label = _canon_label(m.group(1))

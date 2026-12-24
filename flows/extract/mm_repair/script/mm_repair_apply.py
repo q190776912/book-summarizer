@@ -80,6 +80,7 @@ _boot.setup()
 import repairs
 import mm_repair_manifest
 from page_json import PageJson
+from lib.extraction_state import check_audit_run
 
 import sys, os, json, argparse, glob, time
 sys.stdout.reconfigure(encoding="utf-8")
@@ -138,6 +139,22 @@ def route_misfiled_segments(corr, tf_map, key, log=None):
     return True
 
 
+def valid_replacement(value):
+    """Reject the entire replacement if even one segment would erase content."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if not isinstance(value, list) or not value:
+        return False
+    for segment in value:
+        if not isinstance(segment, dict) or segment.get("type") not in ("text", "formula"):
+            return False
+        field = "text" if segment["type"] == "text" else "latex"
+        content = segment.get(field)
+        if not isinstance(content, str) or not content.strip():
+            return False
+    return True
+
+
 def bbox_to_poly(bbox):
     """把 [x0,y0,x1,y1] 包围盒转成 OCR 的 poly（4 角点扁平 [x0,y0,x1,y0,x1,y1,x0,y1]）。"""
     if not bbox or len(bbox) < 4:
@@ -191,8 +208,10 @@ def open_verdict_gate(mm_dir):
 def apply(extract_dir, dry=False, repairs_path=None):
     mm_dir = os.path.join(extract_dir, REPAIR_DIRNAME)
     manifest_path = os.path.join(mm_dir, "manifest.json")
+    default_repairs = Path(mm_dir) / "repairs.json"
     if repairs_path is None:
-        repairs_path = os.path.join(mm_dir, "repairs.json")
+        repairs_path = default_repairs
+    using_default = Path(repairs_path).resolve() == default_repairs.resolve()
     if not os.path.isfile(manifest_path):
         print("MM_APPLY: no manifest.json — run mm_repair_audit.py first")
         return 1
@@ -205,6 +224,11 @@ def apply(extract_dir, dry=False, repairs_path=None):
         return 1
 
     manifest = mm_repair_manifest.MmRepairManifest.load(manifest_path).data
+    try:
+        check_audit_run(extract_dir, manifest)
+    except (ValueError, AttributeError, OSError) as exc:
+        print(f"MM_APPLY: {exc}")
+        return 1
     rep = repairs.Repairs.load(repairs_path).to_dict()
     # 归一化 part 文件的页码键为零填充 3 位（"71" -> "071"），与 manifest 键一致，
     # 否则 <100 页的 corrections/ok/to_structured 会因键不匹配被静默丢弃（Bug 2026-08-17）。
@@ -219,12 +243,14 @@ def apply(extract_dir, dry=False, repairs_path=None):
     converted = 0
     converted_text = 0
     log = []
+    writes = []
 
     for pstr, page_info in manifest.get("pages", {}).items():
         pno = int(pstr)
         pf = os.path.join(extract_dir, f"page_{pno:03d}.json")
         if not os.path.isfile(pf):
-            continue
+            print(f"MM_APPLY: 缺少清单页 {pf}，未写入")
+            return 1
         data = PageJson.load(pf).data
         texts = data.get("text", [])
         formulas = data.get("formulas", [])
@@ -243,68 +269,58 @@ def apply(extract_dir, dry=False, repairs_path=None):
         for e in page_info.get("entries", []):
             # 幂等护栏：manifest 已 resolved 的条目（含 to_structured 插入/删除后的索引偏移）
             # 一律跳过，杜绝重跑时把相邻元素当原条目二次转换/写错位置。
-            if e.get("resolved"):
+            if e.get("resolved") is True:
                 continue
             key = e["key"]
             kind = e["type"]
             idx = e["index"]
+            blocks = texts if kind == "text" else formulas
+            field = "text" if kind == "text" else "latex"
+            if (kind not in ("text", "formula") or type(idx) is not int
+                    or key != f"{kind}:{idx}" or not 0 <= idx < len(blocks)
+                    or ("current" in e and blocks[idx].get(field, "" if kind == "text" else None) != e["current"])):
+                print(f"MM_APPLY: {pstr} {key} 与审计时的条目不符，请重新审计，未写入")
+                return 1
+            decisions = sum(key in group for group in (corr, tf_map, ok_set, unavail_set))
+            if not decisions:
+                continue
+            if using_default and e.get("source") == "recheck":
+                print(f"MM_APPLY: {pstr} {key} 为返修项，请用 --repairs 指定本次独立裁决，未写入")
+                return 1
+            if decisions > 1:
+                print(f"MM_APPLY: {pstr} {key} 含冲突裁决，未写入")
+                return 1
             route_misfiled_segments(corr, tf_map, key, log)
-            if key in corr:
-                new_val = corr[key]
-                if kind == "text" and idx < len(texts):
-                    entry = texts[idx]
-                    if entry.get("text") != new_val:
-                        entry["text_ocr"] = entry.get("text")
-                        entry["text"] = new_val
-                        entry["mm_repaired"] = True
-                        applied += 1
-                        log.append(f"  page {pno:03d} {key}: text repaired "
-                                   f"(was {len(entry['text_ocr'])} chars)")
-                        changed = True
-                    e["resolved"] = True
-                elif kind == "formula" and idx < len(formulas):
-                    entry = formulas[idx]
-                    if entry.get("latex") != new_val:
-                        entry["latex_ocr"] = entry.get("latex")
-                        entry["latex"] = new_val
-                        entry["mm_repaired"] = True
-                        applied += 1
-                        log.append(f"  page {pno:03d} {key}: latex repaired")
-                        changed = True
-                    e["resolved"] = True
-                else:
-                    # 🔴 索引越界（repairs.json 相对已写回的 page_*.json 过期，
-                    # 常见于 to_structured 删除/替换后的索引漂移）：绝不置
-                    # resolved —— 否则修复被静默丢弃还贡献「假绿」完成标记。
-                    # 保持未解析，让 _all_resolved 门如实拦截并提示重审。
-                    log.append(f"  page {pno:03d} {key}: SKIP ({kind}[{idx}] 越界，"
-                               f"repairs.json 疑似过期——请重跑 audit 后再 apply)")
-            elif key in ok_set:
-                if kind == "text" and idx < len(texts):
-                    texts[idx]["mm_reviewed"] = True
-                    e["resolved"] = True
-                elif kind == "formula" and idx < len(formulas):
-                    formulas[idx]["mm_reviewed"] = True
-                    e["resolved"] = True
-                else:
-                    log.append(f"  page {pno:03d} {key}: SKIP ({kind}[{idx}] 越界，"
-                               f"repairs.json 疑似过期——请重跑 audit 后再 apply)")
+            if (key in corr or key in tf_map) and not valid_replacement(corr.get(key, tf_map.get(key))):
+                print(f"MM_APPLY: {pstr} {key} 修正值为空或分段格式无效，未写入")
+                return 1
+            entry = blocks[idx]
+            if key not in unavail_set:
+                entry.pop("mm_unavailable", None)
+            if key in ok_set or (key in corr and corr[key] == entry.get(field)):
+                entry["mm_reviewed"] = True
+                e["resolved"] = True
                 reviewed += 1
                 changed = True
-            elif kind == "text" and key in tf_map and idx < len(texts):
+            elif key in corr:
+                entry.setdefault(field + "_ocr", entry.get(field))
+                entry[field] = corr[key]
+                entry["mm_repaired"] = True
+                e["resolved"] = True
+                applied += 1
+                changed = True
+                log.append(f"  page {pno:03d} {key}: {field} repaired")
+            elif kind == "text" and key in tf_map:
                 # 被误判为文本的整行（或整行中的一段）→ 拆成 formulas[]/text[] 新段。
                 # to_structured 值可以是：
                 #   - 字符串：整行即一个公式（旧行为）；
                 #   - 分段列表：一行其实是「文本+公式+文本+…」交错，需保留行内顺序。
-                entry = texts[idx]
                 val = tf_map[key]
                 line_bbox = poly_to_bbox(entry.get("poly"))
                 if isinstance(val, str):
                     segs = [{"type": "formula", "latex": val}]
-                elif isinstance(val, list):
-                    segs = val
                 else:
-                    segs = []
+                    segs = val
 
                 def _seg_weight(s):
                     if s.get("type") == "formula":
@@ -357,21 +373,18 @@ def apply(extract_dir, dry=False, repairs_path=None):
                 changed = True
                 e["resolved"] = True
 
-            elif kind == "formula" and key in tf_map and idx < len(formulas):
+            elif kind == "formula" and key in tf_map:
                 # 被 MFD 误判为公式的整条（或整条中的一段）实际是文本 → 转回 text[]。
                 # to_structured 值语义与 text 方向对称：
                 #   - 字符串：整条公式实际就是一个文本串；
                 #   - 分段列表：公式内「文本 + 公式 + …」交错，文本段转回 text[]，
                 #     公式段留在 formulas[]（合并为原公式项的 latex）。
-                entry = formulas[idx]
                 val = tf_map[key]
                 fbbox = entry.get("bbox") or [0, 0, 0, 0]
                 if isinstance(val, str):
                     segs = [{"type": "text", "text": val}]
-                elif isinstance(val, list):
-                    segs = val
                 else:
-                    segs = []
+                    segs = val
                 text_segs = [s for s in segs if s.get("type") == "text"]
                 formula_segs = [s for s in segs if s.get("type") == "formula"]
                 if text_segs:
@@ -387,7 +400,7 @@ def apply(extract_dir, dry=False, repairs_path=None):
                                    f"({len(s.get('text', ''))} chars)")
                 if formula_segs:
                     merged_latex = " ".join(s.get("latex", "") for s in formula_segs)
-                    entry["latex_ocr"] = entry.get("latex")
+                    entry.setdefault("latex_ocr", entry.get("latex"))
                     entry["latex"] = merged_latex
                     entry["mm_repaired"] = True
                     applied += 1
@@ -403,22 +416,17 @@ def apply(extract_dir, dry=False, repairs_path=None):
                 # 条目经多轮视觉审读仍不可恢复（纯 OCR 噪声 / 严重乱码碎片）。
                 # reviewed-but-unrecoverable：resolved=True（闸门放行），
                 # 并标 mm_unavailable 让下游 write-source/verify 跳过、不污染内容。
-                if kind == "text" and idx < len(texts):
-                    texts[idx]["mm_unavailable"] = True
-                    e["resolved"] = True
-                    e["mm_unavailable"] = True
-                    data["MM_UNAVAILABLE"] = True
-                    changed = True
-                elif kind == "formula" and idx < len(formulas):
-                    formulas[idx]["mm_unavailable"] = True
-                    e["resolved"] = True
-                    e["mm_unavailable"] = True
-                    data["MM_UNAVAILABLE"] = True
-                    changed = True
-                else:
-                    # 越界：与 corr/ok 分支同规——不置 resolved，如实拦截。
-                    log.append(f"  page {pno:03d} {key}: SKIP ({kind}[{idx}] 越界，"
-                               f"repairs.json 疑似过期——请重跑 audit 后再 apply)")
+                entry["mm_unavailable"] = True
+                e["resolved"] = True
+                e["mm_unavailable"] = True
+                data["MM_UNAVAILABLE"] = True
+                changed = True
+
+        if (to_delete or text_replacements or text_insertions or to_delete_formula or formula_insertions):
+            # Later verdicts must never address indices shifted by this partial apply.
+            if any(not e.get("resolved") for e in page_info["entries"]):
+                print(f"MM_APPLY: {pstr} 结构转换会移动未裁决条目的位置，请先完成该页裁决，未写入")
+                return 1
 
         # 循环外用统一重建 text[]/formulas[]：先跳过被整体转换的项，再把拆分出的
         # 段按阅读顺序放回。单趟重建避免删除/插入导致的索引错位。
@@ -449,11 +457,13 @@ def apply(extract_dir, dry=False, repairs_path=None):
             formulas = data["formulas"]
 
         if changed and not dry:
-            PageJson(data=data).dump(pf)
+            if data.get("MM_UNAVAILABLE") and not any(b.get("mm_unavailable") for b in texts + formulas):
+                data.pop("MM_UNAVAILABLE")
+            writes.append((pf, data))
 
     # 仅当 manifest 所有条目均已 resolved 才标 applied；否则标 partial，杜绝假绿
     _all_resolved = all(
-        e.get("resolved")
+        e.get("resolved") is True
         for _p in manifest.get("pages", {}).values()
         for e in _p.get("entries", [])
     )
@@ -463,6 +473,15 @@ def apply(extract_dir, dry=False, repairs_path=None):
     manifest["converted"] = converted
     manifest["converted_text"] = converted_text
     if not dry:
+        # Validate every page before committing. A bad later verdict must not
+        # leave earlier insertions/deletions paired with stale manifest indices.
+        try:
+            check_audit_run(extract_dir, manifest)
+        except (ValueError, OSError) as exc:
+            print(f"MM_APPLY: {exc}")
+            return 1
+        for pf, data in writes:
+            PageJson(data=data).dump(pf)
         mm_repair_manifest.MmRepairManifest(data=manifest).dump(manifest_path)
 
     for line in log:
@@ -480,58 +499,25 @@ def _maybe_write_extraction_done(extract_dir):
     mm_repaired/mm_reviewed/mm_converted 标记（或整页 MM_UNAVAILABLE）。
     任一不满足则告警且不写，杜绝「手 touch 假绿 / apply 已跑但大量未修」被当作完成。
     """
-    mpath = os.path.join(extract_dir, "_mm_repair", "manifest.json")
-    if not os.path.exists(mpath):
-        print("[mm_repair_apply] 无 manifest，跳过 _extraction_done.json 写入。")
-        return
-    try:
-        m = json.load(open(mpath, encoding="utf-8"))
-    except Exception as e:
-        print(f"[mm_repair_apply] manifest 读取失败: {e}")
-        return
-    entries = [e for pg in m.get("pages", {}).values() for e in pg.get("entries", [])]
-    total = len(entries)
-    resolved = sum(1 for e in entries if e.get("resolved"))
-    if total and resolved < total:
-        print(f"[mm_repair_apply] ⚠️ MM Repair 未真完成（manifest {resolved}/{total} resolved），"
-              f"不写 _extraction_done.json（避免假绿）。请继续模式 A 视觉审读后重跑 apply。")
-        return
-    # 每页标记核对：只对 manifest 中实际出现过条目（被 flag）的页面要求 mm 标记。
-    # 未被 flag 的页面没有任何待修条目，自然不需要 mm 标记。
-    # manifest entries carry NO "page" field — the page number is the KEY of
-    # m["pages"] (e.g. "003"). Derive the flagged-page set from those keys;
-    # building it from e.get("page", 0) yields {0} and silently skips every
-    # real page file, so the per-page marker check below becomes dead code and
-    # a false-green slips through. Bug found 2026-08-20 (数学物理方程 pure-scan).
-    manifest_pages = set(int(k) for k in m.get("pages", {}).keys())
-    pages = glob.glob(os.path.join(extract_dir, "page_*.json"))
-    for pf in pages:
-        try:
-            data = json.load(open(pf, encoding="utf-8"))
-        except Exception:
-            print(f"[mm_repair_apply] 页 {os.path.basename(pf)} 读取失败，不写 marker。")
-            return
-        pno = data.get("page", 0)
-        if pno not in manifest_pages:
-            continue
-        texts = data.get("text", []) + data.get("formulas", [])
-        ok = any(isinstance(t, dict) and (t.get("mm_repaired") or t.get("mm_reviewed")
-                                          or t.get("mm_converted")) for t in texts)
-        if not ok and not data.get("MM_UNAVAILABLE"):
-            print(f"[mm_repair_apply] ⚠️ 页 {os.path.basename(pf)} 仍无 mm 标记，"
-                  f"MM Repair 未真完成，不写 _extraction_done.json。")
-            return
-    marker = os.path.join(extract_dir, "_extraction_done.json")
-    if os.path.exists(marker):
-        return
-    json.dump({
-        "generated_by": "mm_repair_apply.py",
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "resolved": resolved,
-        "total": total,
-    }, open(marker, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print(f"[mm_repair_apply] ✅ MM Repair 真完成，已写出 _extraction_done.json"
-          f" ({resolved}/{total} resolved)。")
+    from lib.extraction_state import check_repair, write_json
+    from flows._flow_contract import physical_evidence
+    marker = Path(extract_dir) / "_extraction_done.json"
+    book = Path(extract_dir).resolve().parent
+    if book.name == "_extract":
+        book = book.parent
+    ok, detail = physical_evidence.pages_all_landed(str(book), extract_dir)
+    if ok:
+        ok, detail = check_repair(extract_dir)
+    if not ok:
+        marker.unlink(missing_ok=True)
+        print(f"[mm_repair_apply] {detail}，暂不写完成标记")
+        return False
+    m = json.loads((marker.parent / "_mm_repair" / "manifest.json").read_text(encoding="utf-8-sig"))
+    total = sum(len(pg["entries"]) for pg in m["pages"].values())
+    write_json(marker, {"generated_by": "mm_repair_apply.py", "resolved": total, "total": total,
+                        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    print(f"[mm_repair_apply] MM Repair 通过，已写出 {marker}")
+    return True
 
 
 def main():

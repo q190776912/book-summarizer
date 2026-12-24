@@ -46,7 +46,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import tempfile
 import sys
 from pathlib import Path
 
@@ -282,31 +282,33 @@ def _load_done_index(out_dir):
     只登记首行确为 `DONE` 的单元——`DRAFT` 单元没有劳动可保护，重建本就是目的。
     """
     mpath = os.path.join(out_dir, "manifest.json")
-    if not os.path.exists(mpath):
+    folder = Path(out_dir)
+    if not folder.exists() or not any(folder.iterdir()):
         return {}
     try:
-        with open(mpath, encoding="utf-8-sig") as f:
-            old = json.load(f)
-    except Exception as _e:
-        # 🔴 本索引用于保护已 DONE 单元；调用方随后可能整目录清空重建
-        # (--force)，空账本 = 把所有已改好的单元当草稿重建（数据全丢）。
-        raise RuntimeError(
-            "[split_draft_units] 旧 manifest 读取/解析失败，拒绝以空账本放行"
-            "（--force 会清空全部已 DONE 单元）: %s (%r)" % (mpath, _e)) from _e
-    old_units = old.get("units") or []
+        old = json.loads(Path(mpath).read_text(encoding="utf-8-sig"))
+        old_units = old["units"]
+        if not isinstance(old_units, list):
+            raise ValueError("units 必须为列表")
+        names = [u["file"] for u in old_units]
+        if any(not n or Path(n).name != n or not n.endswith(".md") for n in names):
+            raise ValueError("单元文件名异常")
+        if len(set(names)) != len(names) or set(names) != {f.name for f in folder.glob("*.md")}:
+            raise ValueError("清单与实际单元文件不一致")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError(f"{mpath} 无法安全重建已 DONE 单元，请先恢复清单和单元文件：{error}") from error
     keys = _done_keys(old_units)
     out, seen = {}, set()
     for k, u in zip(keys, old_units):
         fn = os.path.join(out_dir, u.get("file") or "")
-        if not u.get("file") or not os.path.exists(fn):
+        text = Path(fn).read_text(encoding="utf-8-sig")
+        first = text.split("\n", 1)[0]
+        if not _is_done_first_line(first):
+            if not _DRAFT_RE.match(first):
+                raise RuntimeError(f"{fn} 单元标记无法识别，拒绝重建")
             continue
-        try:
-            with open(fn, encoding="utf-8") as f:
-                text = f.read()
-        except Exception:
-            continue
-        if not _is_done_first_line(text.split("\n", 1)[0]):
-            continue
+        if not u.get("hash") or not isinstance(u["hash"], str):
+            raise RuntimeError(f"{fn} 缺少原稿哈希，拒绝重建")
         if k in out:
             # 旧 manifest 自身身份重复（正常流程产不出，损坏账本才可能）：该键整桶丢弃。
             seen.add(k)
@@ -350,13 +352,33 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
     if os.path.isdir(out_dir) and any(True for _ in os.scandir(out_dir)) and not force:
         print("[split_draft_units] %s 已存在 units 目录，跳过（--force 覆盖）。" % chapter_label(ch_key))
         return os.path.join(out_dir, "manifest.json")
-    # 🔴 --force 必须清空旧 units 目录，否则上一 run 残留的孤儿/内容 bleed 文件
-    # 会留存在磁盘（manifest 已不含它们，但文件仍在），造成 merge/verify 噪声。
-    _done_idx = _load_done_index(out_dir) if keep_done else {}
-    if force and os.path.isdir(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
+    # 先完整写完新目录，再切换。旧单元在同盘留底，写入失败不影响已改稿。
+    old = _load_done_index(out_dir)
+    if old and not keep_done:
+        raise RuntimeError("已有 DONE 单元，请使用 --force --keep-done")
+    parent = Path(out_dir).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".draft-", dir=parent) as tmp:
+        staged = Path(tmp) / "units"
+        staged.mkdir()
+        _write_units(staged, units, ch_key, language, old, keep_done)
+        backup = None
+        if os.path.isdir(out_dir):
+            backups = Path(ext) / "_draft_backups"
+            backups.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix=Path(out_dir).name + "-", dir=backups)) / "units"
+            os.replace(out_dir, backup)
+        try:
+            os.replace(staged, out_dir)
+        except BaseException:
+            if backup is not None:
+                os.replace(backup, out_dir)
+            raise
+    print(f"[split_draft_units] 已写入 {out_dir}" + (f"；旧稿备份 {backup}" if backup else ""))
+    return os.path.join(out_dir, "manifest.json")
 
+
+def _write_units(out_dir, units, ch_key, language, _done_idx, keep_done):
     manifest = {
         "chapter_key": str(ch_key),
         "language": language,
@@ -413,29 +435,9 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
 
 
 def _count_done(ext, keys):
-    """目标章现有 units 里首行为 DONE 的单元数（--force 覆盖前的毁稿计数器）。"""
-    n = 0
-    for k in keys:
-        d = os.path.join(ext, OUT_SUB, unit_dir_name(k))
-        mp = os.path.join(d, "manifest.json")
-        if not os.path.exists(mp):
-            continue
-        try:
-            with open(mp, encoding="utf-8") as f:
-                units = (json.load(f) or {}).get("units") or []
-        except Exception:
-            continue
-        for u in units:
-            fp = os.path.join(d, u.get("file") or "")
-            if not os.path.exists(fp):
-                continue
-            try:
-                with open(fp, encoding="utf-8") as f:
-                    if _is_done_first_line(f.readline()):
-                        n += 1
-            except Exception:
-                pass
-    return n
+    """在任何一章动笔前，核实全部旧稿。"""
+    return sum(len(_load_done_index(os.path.join(ext, OUT_SUB, unit_dir_name(k))))
+               for k in keys)
 
 
 def main():
@@ -461,12 +463,19 @@ def main():
         chapters = argv[1:]
     keys = [k for k in list_chapter_keys(ext)
             if not chapters or k in {str(c) for c in chapters}]
-    if force and not keep_done:
+    if not keys:
+        print("[split_draft_units] 无匹配的章节契约")
+        return 2
+    if force:
         # 毁稿护栏：--force 且不带 --keep-done 会把已改好的单元一起打回 DRAFT。
         # 契约修正后重建（Etingof 边界切带那类场景）必须显式带 --keep-done，
         # 否则静默作废 agent 劳动 = 不可逆损失，宁可停下来问。
-        n_done = _count_done(ext, keys)
-        if n_done:
+        try:
+            n_done = _count_done(ext, keys)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"[split_draft_units] BLOCKED: {error}")
+            return 2
+        if n_done and not keep_done:
             print("[split_draft_units] BLOCKED: 目标章已有 %d 个 DONE 单元，"
                   "--force 会全部打回 DRAFT。" % n_done)
             print("  契约修正后重建请改用 `--force --keep-done`"

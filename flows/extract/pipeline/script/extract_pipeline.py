@@ -47,6 +47,7 @@ import torch
 sys.stdout.reconfigure(encoding="utf-8")
 
 from extract_book import init_models, process_batch
+from lib import extraction_state
 
 SKILL_DIR = Path(__file__).parent.absolute()
 BATCH_SIZE = 50
@@ -75,14 +76,14 @@ def existing_pages(extract_dir):
     return nums
 
 
-def find_first_gap(extract_dir, hi=None):
+def find_first_gap(extract_dir, hi=None, pending=()):
     """First page p>=1 that has no page_<p>.json.
 
     Counts up from 1 (the first *discontinuous* gap), NOT highest-existing + 1.
     E.g. with pages 1–10 and 15–20 present, returns 11 (not 21).
     If `hi` is given, once p>hi it returns hi+1 (meaning: nothing missing in 1..hi).
     """
-    existing = existing_pages(extract_dir)
+    existing = existing_pages(extract_dir).difference(pending)
     p = 1
     while True:
         if p not in existing:
@@ -92,9 +93,9 @@ def find_first_gap(extract_dir, hi=None):
             return hi + 1
 
 
-def missing_ranges(extract_dir, lo, hi):
+def missing_ranges(extract_dir, lo, hi, pending=()):
     """Contiguous (s, e) page ranges within [lo, hi] that are NOT yet extracted."""
-    existing = existing_pages(extract_dir)
+    existing = existing_pages(extract_dir).difference(pending)
     ranges = []
     s = None
     for p in range(lo, hi + 1):
@@ -155,6 +156,10 @@ def main():
         START_ARG = 1
         log("--start < 1 clamped to 1")
 
+    if START_ARG > END:
+        ap.error("无效页码范围")
+
+    pending = extraction_state.pending_pages(EXTRACT_DIR, PDF, PDF_TOTAL)
     if args.force:
         # Re-extract the whole requested span from the requested start,
         # overwriting any existing pages.
@@ -167,7 +172,7 @@ def main():
         # discontinuous gap, NOT highest-existing + 1. E.g. with pages 1–10 and
         # 15–20 present, resume from 11 (not 21). The end-page check follows the
         # same logic: if the first gap is past END, nothing is missing.
-        resume_from = find_first_gap(EXTRACT_DIR, END)
+        resume_from = find_first_gap(EXTRACT_DIR, END, pending)
         if resume_from > END:
             log("No missing pages in 1..END; nothing to resume")
             missing = []
@@ -178,12 +183,13 @@ def main():
             else:
                 log("Starting fresh (no existing pages found)")
             ACTUAL_START = max(START_ARG, resume_from)
-            missing = missing_ranges(EXTRACT_DIR, ACTUAL_START, END)
+            missing = missing_ranges(EXTRACT_DIR, ACTUAL_START, END, pending)
 
     # --- Extraction (MFD+MFR+OCR) phase ---
     # `missing` holds contiguous (s, e) page ranges that still need extraction;
     # existing pages are never re-extracted (gap-aware resume fills only gaps).
     if missing:
+        pending = extraction_state.start(EXTRACT_DIR, PDF, PDF_TOTAL, log, missing)
         log("Loading models (single init for all batches)...")
         tasks, mfr_model, mfr_proc, device = init_models(log)
         log("Models loaded. Starting batch loop.")
@@ -213,6 +219,8 @@ def main():
                                       PDF, EXTRACT_DIR, start, end,
                                       MFR_BS, DPI, blog_log,
                                       deskew_mode=args.deskew)
+                        extraction_state.confirm_batch(EXTRACT_DIR, start, end, pending)
+                        extraction_state.record(EXTRACT_DIR, PDF, PDF_TOTAL, "running", pending)
                         blog_log(f"Batch {start}–{end} done")
                     except Exception as e:
                         blog_log(f"Batch {start}–{end} FAILED: {e}")
@@ -242,12 +250,21 @@ def main():
         if device == "cuda":
             torch.cuda.empty_cache()
         gc.collect()
+        if failed:
+            extraction_state.record(EXTRACT_DIR, PDF, PDF_TOTAL, "failed", pending)
+            return 1
     else:
         log("All pages already extracted. Skipping extraction phase.")
 
+    if missing_ranges(EXTRACT_DIR, START_ARG, END):
+        extraction_state.record(EXTRACT_DIR, PDF, PDF_TOTAL, "failed", pending)
+        log("Extraction incomplete: page files missing")
+        return 1
+    extraction_state.confirm_batch(EXTRACT_DIR, START_ARG, END, pending)
+    extraction_state.record(EXTRACT_DIR, PDF, PDF_TOTAL, "complete", pending)
     log("Pipeline finished. (Text extraction only — run the figure_detection "
         "sub-flow after config to produce figures.)")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

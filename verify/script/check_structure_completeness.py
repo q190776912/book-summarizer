@@ -51,7 +51,7 @@ from check_section_attribution import (        # 条目↔节归属闸（锚点�
 from check_section_leak import section_leak_problems  # 节界泄漏闸（同页跨节头 → 尾部条目挂进下一节）
 from verify_config import (
     BookConfig, ConfigLoader, ORDINAL_THREE_LEVEL, ORDINAL_TWO_LEVEL,
-    ORDINAL_SINGLE, ORDINAL_APP, ORDINAL_APP2, ORDINAL_VAKIL,
+    ORDINAL_SINGLE, ORDINAL_APP, ORDINAL_APP2, ORDINAL_VAKIL, ORDINAL_ALNUM,
     LABEL_TO_TYPE, LABEL_TO_TYPE_LC, TYPE_TO_LABEL_EN, TYPE_TO_LABEL_CN,
     _LABEL_CANON, _canon_label, _load_ignore_file,
 )
@@ -357,6 +357,9 @@ def scan_raw_items(ext, ch, start, end, primary_type=None, chapter_first: bool =
                 "scheme": "en2_hybrid", "canon": c, "has_label": True,
             })
         return out
+    from extract_items_en import ALNUM_LAB_RE, alnum_reference
+    has_alnum = primary_type == ORDINAL_ALNUM or any(
+        getattr(g, "type", None) == ORDINAL_ALNUM for g in (groups or []))
     patterns = _PATTERNS
     if primary_type == ORDINAL_THREE_LEVEL and language == "en":
         # EN3 书条目恒带显式标签词（`Label C.S.N`），且编号按类型独立成序
@@ -387,6 +390,15 @@ def scan_raw_items(ext, ch, start, end, primary_type=None, chapter_first: bool =
         def _match_scheme(text, page_no):
             """对一个块文本跑一遍方案匹配；命中并产出候选返回 True。
             原「break」语义（命中即止 / 判为噪声弃块）都终止本轮匹配。"""
+            am = ALNUM_LAB_RE.match(text) if has_alnum else None
+            if am:
+                if (chapter_first and int(am[2]) != int(ch)) or alnum_reference(text, am):
+                    return False
+                key = f"{_canon_label(am[1])}{int(am[2])}{am[3]}.{int(am[4])}"
+                out.append({"key": key, "label": am[1], "page": page_no,
+                            "snippet": text[:120], "scheme": "en_alnum",
+                            "canon": _canon_key(primary_type, key), "has_label": True})
+                return True
             for rgx, scheme in patterns:
                 m = rgx.match(text)
                 if not m:
@@ -424,7 +436,7 @@ def scan_raw_items(ext, ch, start, end, primary_type=None, chapter_first: bool =
                     # 书）下的三段号是三级/四级小节标题（"2.2.1 Preliminaries"、
                     # "13.3.2 Algorithm"—— 尾词恰为节题、会伪装成标签），不是编号
                     # 条目——丢弃，否则回填出幻影项污染契约（Koopman 书实测）。
-                    if primary_type == ORDINAL_TWO_LEVEL:
+                    if primary_type in (ORDINAL_TWO_LEVEL, ORDINAL_ALNUM):
                         return False
                     # 🔴 OCR 粘连幻影守卫（茆书 ch1 p51 实测 2026-09-29）：
                     # 真条头「例1.3.13」与下一行行首数字 6 粘连成「例1.3.136」，
@@ -549,8 +561,11 @@ def _canon_key(primary_type, key):
             if m2:
                 return (int(m2.group(1)), int(m2.group(2)))
         return None
-    if primary_type in (ORDINAL_TWO_LEVEL,):
+    if primary_type in (ORDINAL_TWO_LEVEL, ORDINAL_ALNUM):
         s = _LABEL_RE.sub('', key).strip()
+        am = re.fullmatch(r"(\d{1,2})([A-Z])[.\-·．](\d+)", s)
+        if am:
+            return (int(am[1]), ord(am[2]) - 64, int(am[3]))
         m = re.match(r'^(\d+)[.\-·，．]+(\d+)$', s)
         return (int(m.group(1)), int(m.group(2))) if m else None
     s = _LABEL_RE.sub('', key).strip()
@@ -572,7 +587,7 @@ def _composite_key(primary_type, label, canon):
     相交、整章被误报缺失（2026-08-23 CN 单级书实测）。
     """
     if primary_type in (ORDINAL_THREE_LEVEL, ORDINAL_TWO_LEVEL,
-                        ORDINAL_SINGLE, ORDINAL_APP, ORDINAL_APP2):
+                        ORDINAL_SINGLE, ORDINAL_APP, ORDINAL_APP2, ORDINAL_ALNUM):
         # ORDINAL_APP/APP2：Weibel 附录 Definition A.1.1 与 Exercise A.1.1
         # 同号并存（Lee 附录 Theorem B.2 与 Exercise B.2 同理），无标签复合键
         # 会把两类折叠、假绿。
@@ -790,6 +805,8 @@ def insert_item(tree, key, label, page, canon, snippet=""):
     sec_key = None
     if _PRIMARY in (ORDINAL_THREE_LEVEL, ORDINAL_APP) and len(canon) >= 2:
         sec_key = f"{canon[0]}.{canon[1]}"
+    if _PRIMARY in (ORDINAL_TWO_LEVEL, ORDINAL_ALNUM) and len(canon) == 3:
+        sec_key = f"{canon[0]}.{chr(64 + canon[1])}"
     sn = _section_node(tree, sec_key) if sec_key else None
     # 🔴 邻近锚定回填（Iwaniec-Kowalski ch13 实测 2026-09-28）：无 sec_key 的
     # 章内共享计数器书里，页码归节在同页多节起始时必错判（§13.4/§13.5 同起

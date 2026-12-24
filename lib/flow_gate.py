@@ -95,6 +95,7 @@ def _load(book_dir, extract_dir=None):
 
 def _save(book_dir, data, extract_dir=None):
     p = ledger_path(book_dir, extract_dir)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -205,6 +206,7 @@ def bootstrap(book_dir, extract_dir):
     返回 (ok, gaps) 供调用方提示；绝不伪造。
     """
     from flows._flow_contract import check_evidence
+    from lib.extraction_state import invalidate, write_json
 
     flow = "extract"
     steps = FLOW_ORDER.get(flow, [])
@@ -225,21 +227,26 @@ def bootstrap(book_dir, extract_dir):
         else:
             gaps.append((f"{flow}.{s}", detail))
             stopped = True
+    if stopped:
+        # A failed rebuild must not leave an older marker consumable by make_config.
+        invalidate(extract_dir, book_dir, print, keep_ocr=is_done(
+            book_dir, flow, "extract_text", extract_dir))
+        return False, gaps
     # mm_repair 真完成（含 legacy 物理核对通过）则补写规范完成标记，
     # 让历史书也能被下游 ConfigLoader 的上游闸识别。
-    if is_done(book_dir, flow, "mm_repair"):
+    if is_done(book_dir, flow, "mm_repair", extract_dir):
         marker = os.path.join(extract_dir, "_extraction_done.json")
         if not os.path.exists(marker):
             try:
-                import json as _json
-                _json.dump({
+                write_json(marker, {
                     "bootstrapped": True,
                     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "note": "由 flow_runner bootstrap 依据物理证据补写；"
                             "非 mm_repair_apply 原生写出。",
-                }, open(marker, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            except Exception:
-                pass
+                })
+            except OSError as error:
+                unmark(book_dir, flow, "mm_repair", extract_dir)
+                return False, [("extract.mm_repair", str(error))]
     # write_source（config / figure_detection / structure /
     # draft 归入此 flow）：只增不改——账本已 done 的步骤保持原样（merge_translation
     # 等重跑型证据不在此重跑，避免历史书误清账）；仅对未 done 的步骤依物理证据

@@ -22,13 +22,13 @@ DONE。完整性由门控机械核对——翻译单元缺文件 / 仍 DRAFT / �
 
 适用范围
 --------
-只服务**源语言为外语（英文书）**的书：en → cn。中文书（源语言即中文）无翻译阶段，
+英文书生成中文译稿，其他外语书分别生成中文和英文译稿。中文书（源语言即中文）无翻译阶段，
 整体跳过。
 
 用法
 ----
     python flows/write-source/script/init_translate_units.py <extract_dir> [ch ...] [--force] [--scaffold]
-    # 不传 <ch> 即全部章；--force 重建 manifest；--scaffold 顺带补齐缺失单元的源文骨架
+    # 不传 <ch> 即全部章；--force 将过期译文恢复成 DRAFT，保留正文，重译后再标 DONE；--scaffold 顺带补齐缺失单元的源文骨架
 输出
 ----
     <extract_dir>/book_structure/units-translate/ch{N}/manifest.json
@@ -62,17 +62,12 @@ import gate_units as _gate
 # 与源单元目录同级别（book_structure/units-translate），结构一致
 OUT_SUB = os.path.join(_ac.OUT_DIR_NAME, "units-translate")
 
-# 源 → 目标语言映射（仅外语书派生翻译）
-_TARGET = {"en": "cn"}
+from lib.translation_targets import targets, units_for
+from lib.extraction_state import write_json, write_text
 
 
 def _hash_text(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
-
-
-def _target_language(src_lang):
-    """源语言 → 目标语言；中文书返回 None（无翻译阶段）。"""
-    return _TARGET.get((src_lang or "").lower())
 
 
 def init_chapter(ext, ch_key, force=False, scaffold=False):
@@ -87,9 +82,9 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
                          "split_draft_units + agent 改好单元）。" % chapter_label(ch_key))
     with open(mpath, encoding="utf-8") as f:
         src_manifest = json.load(f)
-    src_lang = src_manifest.get("language") or "cn"
-    tgt_lang = _target_language(src_lang)
-    if tgt_lang is None:
+    src_lang = src_manifest.get("language")
+    languages = targets(src_lang)
+    if not languages:
         print("[init_translate_units] %s 源语言=%s（中文书无翻译阶段），跳过。"
               % (chapter_label(ch_key), src_lang))
         return None
@@ -101,16 +96,28 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
                          "%s\n须先把源单元按 writing-rules 改好（DONE + 质量校验通过）。"
                          % (chapter_label(ch_key), gdet))
 
-    out_dir = os.path.join(ext, OUT_SUB, unit_dir_name(ch_key))
+    paths = [_init_target(ext, ch_key, src_dir, src_manifest, lang, force, scaffold)
+             for lang in languages]
+    return paths[0]
+
+
+def _init_target(ext, ch_key, src_dir, src_manifest, tgt_lang, force, scaffold):
+    src_lang = src_manifest["language"]
+    out_dir = os.path.join(ext, _ac.OUT_DIR_NAME, units_for(tgt_lang), unit_dir_name(ch_key))
     os.makedirs(out_dir, exist_ok=True)
 
+    mpath_out = Path(out_dir) / "manifest.json"
+    old = json.loads(mpath_out.read_text(encoding="utf-8-sig")) if mpath_out.exists() else {}
+    by_name = {u["file"]: u for u in old.get("units", [])}
+    if len(by_name) != len(old.get("units", [])):
+        raise SystemExit(f"拒绝覆盖含重复文件名的清单 {mpath_out}")
     manifest = {
         "chapter_key": str(ch_key),
         "language": tgt_lang,
         "source_language": src_lang,
         "source_units_dir": os.path.join(_ac.OUT_DIR_NAME, "units",
                                          unit_dir_name(ch_key)).replace("\\", "/"),
-        "final_md": "",
+        "final_md": old.get("final_md", ""),
         "units": [],
     }
     n_scaffold = 0
@@ -120,14 +127,27 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
         # 🔴 src_hash = 初始化「那一刻」的源正文哈希（源单元已在步骤 5 定稿；
         # 之后源单元若再被修改，check_translate_parity 据此检出「译源不同步」）。
         cur = _hash_text(body.rstrip("\n"))
+        tf = Path(out_dir) / u["file"]
+        prior = by_name.get(u["file"], {})
+        snapshot = cur
+        if tf.exists() and prior.get("src_hash") != cur:
+            # An unchanged DONE translation cannot attest to a new source.
+            if force:
+                text = tf.read_text(encoding="utf-8-sig")
+                if not text.startswith("<!-- book-summarizer "):
+                    raise SystemExit(f"无法识别译文标记，拒绝覆盖 {tf}")
+                write_text(tf, text.replace(" DONE unit:", " DRAFT unit:", 1))
+            else:
+                snapshot = prior.get("src_hash")
+                print(f"[待重译] 保留旧快照 {tf.name}，请用 --force 将过期译文标为 DRAFT 后重译。")
         rec = {
             "id": u.get("id") or "",
             "file": u["file"],
             "type": u.get("type") or "",
             "key": u.get("key") or "",
             "name": u.get("name") or "",
-            "hash": cur,
-            "src_hash": cur,
+            "hash": snapshot,
+            "src_hash": snapshot,
         }
         # 透传契约真值（公式序标/图片/内容块）：翻译门控与源门控共用同一套对账。
         # 🔴 **仅在源 manifest 确有该键时透传**——缺键 ≠ 空列表：老源 manifest 无
@@ -149,13 +169,11 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
                 with open(tf, "w", encoding="utf-8") as f:
                     f.write(text)
                 n_scaffold += 1
-    mpath_out = os.path.join(out_dir, "manifest.json")
-    with open(mpath_out, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    write_json(mpath_out, manifest)
     print("[init_translate_units] %s manifest 已初始化（%d 单元，%s→%s）%s"
           % (chapter_label(ch_key), len(manifest["units"]), src_lang, tgt_lang,
              "；补齐 %d 个源文骨架" % n_scaffold if n_scaffold else ""))
-    return mpath_out
+    return str(mpath_out)
 
 
 def main():

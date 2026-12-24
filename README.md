@@ -53,21 +53,29 @@
 
 ```bash
 # 1. 归位 PDF（目录契约：<corpus_root>/<书名>/<书名>.pdf）
-# 2. 跑流程（严格顺序，flow_runner 机械把关）
-python tools/flow_runner.py run "<corpus_root>/<书名>" prep env
-python tools/flow_runner.py run "<corpus_root>/<书名>" extract place_pdf
-python tools/flow_runner.py run "<corpus_root>/<书名>" extract extract_text   # 后台提取（Windows 用 PowerShell 启动写法，见 extract.md）
-# ... extract.mm_repair → write_source: config → build_chapter_map（OCR 证据算章界）→ figure_detection → structure（完整性闸门）→ draft（拆分单元，每 item 一单元）
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source config
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source build_chapter_map
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source figure_detection
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source structure
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source draft
-# 3. 逐单元改好 →（仅英文书）逐单元翻译 → 拼接源+译两版 → 批量校验（一次覆盖两版）
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source write_chapters
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source translate_chapters   # 仅英文书
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source merge_all
-python tools/flow_runner.py run "<corpus_root>/<书名>" write_source verify_source
+# 2. 手动任务按 run 的提示完成，再用 mark 确认。以下每行在上一步完成后运行。
+python tools/flow_runner.py run "<书目录>" prep env
+python tools/flow_runner.py mark "<书目录>" prep env
+python tools/flow_runner.py run "<书目录>" extract place_pdf
+python tools/flow_runner.py mark "<书目录>" extract place_pdf
+python tools/flow_runner.py run "<书目录>" extract extract_text
+# 等待后台任务结束。多册书启动时加 --pdf "<本册.pdf>"，本册的每一步均加 --extract "<书目录>/_extract/<册名>"。
+python tools/flow_runner.py mark "<书目录>" extract extract_text
+python tools/flow_runner.py run "<书目录>" extract mm_repair
+python tools/flow_runner.py mark "<书目录>" extract mm_repair
+python tools/flow_runner.py run "<书目录>" write_source config
+python tools/flow_runner.py mark "<书目录>" write_source config
+python tools/flow_runner.py run "<书目录>" write_source build_chapter_map
+python tools/flow_runner.py run "<书目录>" write_source figure_detection
+python tools/flow_runner.py run "<书目录>" write_source structure
+python tools/flow_runner.py run "<书目录>" write_source draft
+python tools/flow_runner.py run "<书目录>" write_source write_chapters
+python tools/flow_runner.py mark "<书目录>" write_source write_chapters
+python tools/flow_runner.py run "<书目录>" write_source merge_source
+python tools/flow_runner.py run "<书目录>" write_source translate_chapters
+# 中文源无需生成译文，也要标记翻译步骤，随后做最终校验。
+python tools/flow_runner.py mark "<书目录>" write_source translate_chapters
+python tools/flow_runner.py run "<书目录>" write_source merge_translation
 ```
 
 完整流程与每步规则见 **[`SKILL.md`](SKILL.md)**（Stage 0 → 2 主流程、写源硬闸、flow_gate 强制顺序）与 `flows/<stage>/<stage>.md`。

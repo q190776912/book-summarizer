@@ -828,6 +828,10 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
             continue
         present_files.add(u["file"])
         mark, uid, utype, key, body, bh = _read_unit(up)
+        if units_sub != "units" and "src_hash" in u:
+            source = os.path.join(ext, _ac.OUT_DIR_NAME, "units", unit_dir_name(ch_key), u["file"])
+            if not u["src_hash"] or _read_unit(source)[-1] != u["src_hash"]:
+                problems.append(f"单元 {u['file']} 源文已变化，须重新派生并重译")
         if mark is None:
             problems.append("单元 %s（%s %s）首行标记缺失/损坏——须含 DONE 标记" % (
                 u["file"], u["type"], u["key"]))
@@ -926,7 +930,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
                     # 🔴 源单元语言闸（#24）：manifest 记的书籍语言非中文时，源单元
                     # 正文出现中文即打回（Shafarevich I 实测 119 个单元被写成中文）。
                     source_language=(manifest.get("language")
-                                     if units_sub == "units" else None),
+                                     if units_sub != "units-translate" else None),
                     # 🔴 P1 证明分条闸同照抄闸：只跑源单元。译单元逐行镜像已过该闸的
                     # 冻结源单元，源侧散文式证明不得在译侧被拆成 `1. 2. 3.`。
                     translation=(units_sub != "units"),
@@ -952,7 +956,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
                     u["file"], u["type"], u["key"], "；".join(qproblems[:4])))
             # 🔴 译文语言残留闸（仅 units-translate；2026-09-24 real-analysis
             # ch21/22 教训：标签译了、证明散文仍整段英文的半截翻译，哈希对账抓不住）
-            if units_sub != "units":
+            if units_sub != "units" and manifest.get("language") != "en":
                 lang_probs = _quality.english_residues(body)
                 if lang_probs:
                     problems.append("单元 %s（%s %s）翻译语言残留：%s" % (

@@ -56,10 +56,22 @@ EN_LABELS = ["Definition", "Theorem", "Lemma", "Proposition", "Corollary", "Exam
 # 出 (tag 1, 字母 A, 序号 1)，key = `<label> 1A.1`，由 build_structure 规范成
 # `命题1A.1`。字母严格大写（(?-i:[A-Z])），末位 `(?!\d)(?!SEP\d)` 拒绝更深编号，
 # 与 type 1/2/3/8/13/14 的形态天然互斥。
-ALNUM_LAB_RE = re.compile(
-    r'\b(' + '|'.join(EN_LABELS) + r')\b\s*(?:\([^)]*\))?\s*'
-    r'(\d{1,2})((?-i:[A-Z]))' + SEP_TIGHT + r'(\d+)(?!\d)(?!' + SEP_TIGHT + r'\d)',
-    re.IGNORECASE)
+def alnum_pattern(labels):
+    return re.compile(
+        r'^\s*(?:[Il|]{1,2}\s+)?(' + '|'.join(map(re.escape, labels)) +
+        r')(?![A-Za-z])\s*(?:\([^)]*\))?\s*(\d{1,2})((?-i:[A-Z]))' +
+        SEP_TIGHT + r'(\d+)(?!\d)(?!' + SEP_TIGHT + r'\d)', re.IGNORECASE)
+
+
+ALNUM_LAB_RE = alnum_pattern(EN_LABELS)
+
+
+def alnum_reference(txt, match):
+    suffix = txt[match.end():]
+    word = re.match(r"\s*([a-z]+)\b", suffix)
+    return bool(re.match(r"^(?:[)\]},;]|\.[)\]])", suffix)
+                or (word and word.group(1) in MENTION_VERBS))
+
 
 OCR_DIGIT = {'O': 0, 'o': 0, 'Q': 0, 'D': 0, '0': 0,
              'I': 1, 'l': 1, 'i': 1, '1': 1,
@@ -465,6 +477,7 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
             r'(' + EN_OCR_NUM + r')(?:\s*' + SEP_TIGHT + r'(' + EN_OCR_NUM + r'))?',
             re.IGNORECASE,
         )
+    alnum_re = alnum_pattern(lab_labels) if alnum_items and not single else None
     for p in range(start, end + 1):
         fp = os.path.join(extract_dir, f"page_{p:03d}.json")
         if not os.path.exists(fp):
@@ -481,16 +494,21 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
             # 候选集，闸门只能靠 --backfill 每轮重建后补一次（补数据不是根治）。
             # 只替换块首一个词，偏移量不变，故下方所有 m.start()/m.end() 逻辑照旧。
             txt = label_typo_normalize(txt, lab_labels) or txt
+            # Resolve the complete printed token before OCR digit folding (B -> 8).
+            am = alnum_re.match(txt) if alnum_re else None
+            if am:
+                label = _resolve_label(am.group(1), lab_labels)
+                if not label or (label == "Example" and not want_examples) or alnum_reference(txt, am):
+                    continue
+                key = f"{label} {int(am[2])}{am[3]}.{int(am[4])}"
+                if key.lower() not in seen_keys:
+                    seen_keys.add(key.lower())
+                    items.append({"key": key, "label": label, "page": p,
+                                  "text": txt[:am.end()+90].replace("\n", " ")})
+                continue
             for m in lab_re.finditer(txt):
                 label = m.group(1)
-                if label == "Example" and not want_examples:
-                    continue
-                # 数字+字母章位条目（type 19）走下方专用通道 ALNUM_LAB_RE：主干
-                # 正则的 EN_OCR_NUM 不含大写字母，只截出 `1`（幻影键 `命题1`）。
-                # 号后紧跟「大写字母 + 分隔符 + 数字」即让位，避免同页重复。
-                if (alnum_items and not single and m.group(3) is None
-                        and re.match(r'^[A-Z]' + SEP_TIGHT + r'\d',
-                                     txt[m.end(2):m.end(2) + 4] or '')):
+                if label.lower() == "example" and not want_examples:
                     continue
                 # Heading vs prose reference: a real entry heading starts the
                 # text block (e.g. "THEOREM 8.4. Let k >= 2."); a cross-reference
@@ -730,35 +748,16 @@ def extract_items_en(extract_dir, start, end, want_examples=True, section_scoped
                 snippet = txt[max(0, m.start() - 5):_mend + 90].replace("\n", " ")
                 items.append({"key": key, "label": label,
                               "page": p, "text": snippet})
-            # 数字+字母章位条目通道（type 19，见 ALNUM_LAB_RE 注释）。
-            if alnum_items and not single:
-                for m in ALNUM_LAB_RE.finditer(txt):
-                    _lead = txt[:m.start()].strip()
-                    if _lead and not re.fullmatch(r'[Il|]{1,2}', _lead):
-                        continue                      # 条头须在块首（容许前置单字符 OCR 噪声）
-                    
-                    label = _resolve_label(m.group(1), lab_labels)
-                    if label is None or (label == "Example" and not want_examples):
-                        continue
-                    n1 = _ocr_int(m.group(2))
-                    n2 = _ocr_int(m.group(4))
-                    if n1 is None or n2 is None:
-                        continue
-                    L = m.group(3)
-                    key = f"{label} {n1}{L}.{n2}"
-                    _nkey = re.sub(r'\s+', ' ', key).lower()
-                    if _nkey in seen_keys:
-                        continue
-                    seen_keys.add(_nkey)
-                    snippet = txt[max(0, m.start() - 5):m.end() + 90].replace("\n", " ")
-                    items.append({"key": key, "label": label,
-                                  "page": p, "text": snippet})
             # 🔴 乱码全大写标签兜底（判据见 EN_LAB_RE_CAPS_GARBLE 定义处）。
             # 主干 `lab_re` 跑完后单独一趟：只认「全大写词 + 紧随编号」，再把该词
             # 过 `_resolve_label`（阈值 2）；散文守卫与单调游标与主干同款，故不会
             # 造出比主干更宽松的幻影面。seen_keys / _max_per_label 共用同一账本，
             # 精确匹配先跑 → 同一真身不会被记两遍。
             for m in EN_LAB_RE_CAPS_GARBLE.finditer(txt):
+                # This fallback can only consume a single number. Never truncate a
+                # real two-level heading or revive a reference rejected above.
+                if (not single and re.match(SEP_TIGHT + r"\d", txt[m.end():])) or lab_re.match(txt):
+                    continue
                 if txt[:m.start()].strip():
                     continue                      # 真条头以块首起（与主干同判据）
                 label = _resolve_label(m.group(1), lab_labels)

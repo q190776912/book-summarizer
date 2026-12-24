@@ -516,7 +516,8 @@ def keys_in_md(path, ordinal=ORDINAL_THREE_LEVEL, groups=None,
         groups = [GroupConfig(type=int(ordinal) if ordinal is not None else ORDINAL_THREE_LEVEL)]
     entries, allk = set(), set()
     try:
-        lines = open(path, 'r', encoding='utf-8').readlines()
+        with open(path, 'r', encoding='utf-8') as stream:
+            lines = stream.readlines()
     except Exception:
         return entries, allk
     for g in groups:

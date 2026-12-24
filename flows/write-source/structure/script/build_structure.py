@@ -210,7 +210,11 @@ def _section_of_key(key, ordinal, chapter_first=True, chapter_local=False,
     """
     if chapter_scoped or chapter_local:
         return None
-    if ordinal == ORDINAL_TWO_LEVEL:
+    if chapter_first:
+        alnum = re.search(r'(\d{1,2})[A-Z][.\-·]\d+$', key)
+        if alnum:
+            return alnum[1] + "." + key[alnum.end(1)]
+    if ordinal in (ORDINAL_TWO_LEVEL, ORDINAL_ALNUM):
         # 中文两级：key 形如 "定义1.1"（标签自有计数器），无章节分量 -> 页码归并
         return None
     if chapter_local:
@@ -232,12 +236,6 @@ def _section_of_key(key, ordinal, chapter_first=True, chapter_local=False,
         if _lm.group(3) is None:
             return None
         return "%s.%s" % (_lm.group(1).upper(), _lm.group(2))
-    # 🔴 数字+字母章位条目（type 19，Hatcher Additional Topics）：`1A.1` → 小节 `1.A`
-    # （章号 . 大写字母）。必须**先于** nums 兜底——`re.findall(r'\d+', '1A.1')`
-    # 只见 (1,1) 会把附加专题条目错挂到同号的数字小节 `1.1`。
-    _am = re.match(r'^(\d{1,2})([A-Z])\s*[.\-·]\s*(\d+)', k)
-    if _am and chapter_first:
-        return "%s.%s" % (_am.group(1), _am.group(2))
     nums = re.findall(r"\d+", k)
     if len(nums) >= 2:
         if chapter_first:
@@ -1440,6 +1438,8 @@ def _nf_dedup_items(items):
 def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_keys=None,
                    sec_windows=None, sec_titles=None):
     primary = book.primary_type
+    lang = getattr(book, "language", None)
+    use_latin_labels = bool(lang and lang not in ("cn", "zh"))
     _dir = page_dir or ext
     if getattr(book, "gm_bare_numbered", False):
         # Gelfand-Manin《Methods of Homological Algebra》（config_setting 规则5
@@ -1479,7 +1479,7 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
                 if _cn_rst else None)
         return _single_en_items(_dir, start, end, book, sec_windows=sec_windows,
                                 manual=manual)
-    if primary == ORDINAL_TWO_LEVEL and getattr(book, "language", None) == "en":
+    if primary in (ORDINAL_TWO_LEVEL, ORDINAL_ALNUM) and use_latin_labels:
         # EN two-level books (former ORDINAL_EN=4, now folded into type 2): label-first /
         # number-first / chapter-wide single-digit forms, all extracted by extract_items_en.
         # Labels not in the base EN_LABELS set (e.g. Lee 2e's Exercise / Problem) are appended
@@ -1502,7 +1502,7 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
         _en2_rst = []
         if sec_windows and not book.section_scoped:
             for _g in getattr(book, "ordinal", []) or []:
-                if getattr(_g, "scope", None) == 3:
+                if getattr(_g, "scope", None) == 3 and getattr(_g, "type", None) != ORDINAL_ALNUM:
                     for _nm in getattr(_g, "name", []) or []:
                         if _nm and _nm.lower() not in _en2_rst:
                             _en2_rst.append(_nm.lower())
@@ -1520,6 +1520,9 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
         for it in items:
             lab, _, num = it["key"].partition(" ")
             parts = num.split(".")
+            if (book.chapter_first and re.fullmatch(r"\d+[A-Z]", parts[0])
+                    and str(int(parts[0][:-1])) != str(ch)):
+                continue
             if book.chapter_first and len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) != ch:
                 continue
             it = dict(it)
@@ -1546,7 +1549,7 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
             kept.sort(key=lambda x: ((x.get("page") or 0), _nat_key(x["key"])))
         return kept
 
-    if primary == ORDINAL_THREE_LEVEL and getattr(book, "language", None) == "en" \
+    if primary == ORDINAL_THREE_LEVEL and use_latin_labels \
             and _three_level_en_number_first(_dir, start, end):
         # Kreyszig 式「数字前置」三级英文书（探针判定，见上）：en3 标签前置
         # 抽取器整章漏抽，改走通用三级抽取器（其交叉引用守卫明确按
@@ -1558,7 +1561,7 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
                                     known_sec_titles=sec_titles)
         return _nf_dedup_items(items)
 
-    if (primary == ORDINAL_THREE_LEVEL and getattr(book, "language", None) == "en"
+    if (primary == ORDINAL_THREE_LEVEL and use_latin_labels
             and getattr(book, "two_level_items", False)):
         # HYBRID (Modern Robotics): three-level SECTIONS (C.S, so primary_type==3
         # drives SEC_3 section detection) but two-level LABELED items
@@ -1601,7 +1604,7 @@ def _extract_items(ext, ch, start, end, book, manual=None, page_dir=None, sec_ke
             kept.sort(key=lambda x: ((x.get("page") or 0), _nat_key(x["key"])))
         return kept
 
-    if (primary == ORDINAL_THREE_LEVEL and getattr(book, "language", None) == "en") \
+    if (primary == ORDINAL_THREE_LEVEL and use_latin_labels) \
             or primary in (ORDINAL_APP, ORDINAL_APP2):
         # EN three-level, label-first (e.g. Strogatz, Lasota & Mackey).  The
         # generic three-level extractor is CN-oriented and captures unlabeled

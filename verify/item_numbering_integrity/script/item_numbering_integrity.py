@@ -1448,7 +1448,8 @@ def _md_gap_blocking(ctx):
     if not ctx.md_file:
         return [], [], set(), []
     try:
-        txt = open(ctx.md_file, encoding='utf-8-sig').read()
+        with open(ctx.md_file, encoding='utf-8-sig') as stream:
+            txt = stream.read()
     except Exception as exc:
         # B 层 ORDERING 是 BLOCKING 判据；读不到 md 绝不能返回全空账本（= PASS）。
         raise RuntimeError("B 层 _md_gap_blocking 读取 md 失败: %s (%r)"
@@ -2711,7 +2712,8 @@ def _merged_ocr_overmark_guard(ctx, items, warnings):
     """over-mark 守卫：.md 中带（OCR无法识别）的条目，若其编号已被 book 抽取识别
     → 误标警告（书中其实有该条目，不应标 OCR无法识别）。"""
     try:
-        mdtext = open(ctx.md_file, encoding='utf-8').read()
+        with open(ctx.md_file, encoding='utf-8') as stream:
+            mdtext = stream.read()
     except Exception:
         return
     mark_re = re.compile(r'\*\*([^*]*?(\d+)' + SEP_TIGHT + r'(\d+)' + SEP_TIGHT + r'(\d+)[^*]*?)\*\*')

@@ -91,13 +91,14 @@ import split_draft_units as _split
 import gate_units as _gate
 import check_unit_quality as _quality
 from lib.unit_markers import marker_manifest_mismatch
+from lib.translation_targets import targets, units_for
 
 SRC_SUB = "units"
 TGT_SUB = "units-translate"
 
 _TAG_RE = re.compile(r"\\tag\{([^}]*)\}")
 _IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"')
-_SEC_RE = re.compile(r"§\s*([0-9]+(?:\.[0-9]+)*)")
+_SEC_RE = re.compile(r"§\s*((?:\d+|[A-Z])(?:\.(?:\d+|[A-Z]))*)")
 # 条目编号：**定理9.2** / **Theorem 9.2** / **定义 9.2（名称）**
 # 🔴 必须「先取粗体标签内部、再在内部找编号」——早期写法直接从 `**` 起惰性扫 40 字符，
 # 会从闭合粗体的后半段一路扫到正文里的参考文献编号（源文 `**Remark 9.3**: … Sect.
@@ -108,7 +109,11 @@ _SEC_RE = re.compile(r"§\s*([0-9]+(?:\.[0-9]+)*)")
 # 即断，整个标签提不出 → 译侧 `[]` 对源侧 `['10.11']`。`**` 仍然不可跨越（内容段不得
 # 含连续两个星号），故只把「旧正则漏识的合法标签」补回来，不会把两个真标签并成一个。
 _BOLD_RE = re.compile(r"\*\*((?:[^*\n]|\*(?!\*))+)\*\*")
-_NUM_IN_LABEL_RE = re.compile(r"([0-9]+(?:\.[0-9]+)+)")
+_NUM_IN_LABEL_RE = re.compile(r"(?<![A-Za-z0-9])((?:\d{1,2}[A-Z]|[A-Z]|\d+)(?:\.\d+)+)")
+from key_parse import COMBINED_LABEL_KINDS
+_SINGLE_IN_LABEL = re.compile(
+    r"^\s*(?:" + "|".join(map(re.escape, COMBINED_LABEL_KINDS)) +
+    r")\s*(\d+[a-z]?)(?![A-Za-z\d.])", re.I)
 
 # ── 公式内容对账（判据 9/10）────────────────────────────────────────────
 _INLINE_RE = re.compile(r"\$[^$\n]*\$")
@@ -358,7 +363,7 @@ def _labels(body):
     s = re.sub(r"\$[^$\n]*\$", " ", s)
     out = set()
     for m in _BOLD_RE.finditer(s):
-        n = _NUM_IN_LABEL_RE.search(m.group(1))
+        n = _NUM_IN_LABEL_RE.search(m.group(1)) or _SINGLE_IN_LABEL.match(m.group(1))
         if n:
             out.add(n.group(1))
     return sorted(out)
@@ -475,17 +480,32 @@ def check_chapter_parity(ext, ch_key):
     """比对单章源单元与翻译单元。返回 (ok, problems)。"""
     prime_chapter_kinds(ext)  # 被当库调用时同样保证补篇/附录目录名正确
     src_dir = os.path.join(ext, _ac.OUT_DIR_NAME, SRC_SUB, unit_dir_name(ch_key))
-    tgt_dir = os.path.join(ext, _ac.OUT_DIR_NAME, TGT_SUB, unit_dir_name(ch_key))
+    smp = Path(src_dir) / "manifest.json"
+    if not smp.exists():
+        return False, [f"{chapter_label(ch_key)} 源 manifest.json 缺失"]
+    src = json.loads(smp.read_text(encoding="utf-8-sig"))
+    problems = []
+    for lang in targets(src.get("language", "en")):
+        ok, messages = _check_target(ext, ch_key, src_dir, lang)
+        if not ok:
+            problems.extend([f"[{lang}] {m}" for m in messages])
+    return (False, problems) if problems else (True, [f"{chapter_label(ch_key)} 翻译同构通过"])
+
+
+def _check_target(ext, ch_key, src_dir, lang):
+    tgt_dir = os.path.join(ext, _ac.OUT_DIR_NAME, units_for(lang), unit_dir_name(ch_key))
     problems = []
     if not os.path.isdir(tgt_dir):
-        return False, ["%s 缺 units-translate 目录（先跑 init_translate_units.py 初始化清单）。" % chapter_label(ch_key)]
+        return False, [f"{chapter_label(ch_key)} 缺 {units_for(lang)} 目录（先跑 init_translate_units.py 初始化清单）。"]
     smp, tmp = (os.path.join(d, "manifest.json") for d in (src_dir, tgt_dir))
     if not (os.path.exists(smp) and os.path.exists(tmp)):
         return False, ["%s 源/译 manifest.json 缺失。" % chapter_label(ch_key)]
-    with open(smp, encoding="utf-8") as f:
+    with open(smp, encoding="utf-8-sig") as f:
         src_m = json.load(f)
-    with open(tmp, encoding="utf-8") as f:
+    with open(tmp, encoding="utf-8-sig") as f:
         tgt_m = json.load(f)
+    if tgt_m.get("language", lang) != lang:
+        return False, [f"{tgt_dir} 清单语言与目标语言不符"]
     su, tu = src_m.get("units") or [], tgt_m.get("units") or []
 
     # 1) 单元配对 + 字段一致（判据本体 = `pair_units`，负向测试见其文档）
@@ -498,6 +518,8 @@ def check_chapter_parity(ext, ch_key):
         if not (os.path.exists(sp) and os.path.exists(tp)):
             problems.append("单元 %s 文件缺失（源/译之一不存在）" % a["file"])
             continue
+        if _gate._read_unit(tp)[0] != "DONE":
+            problems.append(f"{b['file']} 译文尚未完成")
         sb, tb = _read_body(sp), _read_body(tp)
         utype = a.get("type")
 
@@ -515,7 +537,12 @@ def check_chapter_parity(ext, ch_key):
             problems.append("单元 %s 译文与源文完全相同（未翻译）" % a["file"])
 
         # 8) 英文残留（半截翻译：标签/证明散文仍是英文，哈希对账抓不住）
-        if utype in ("item", "desc", "exercise") and tb.strip():
+        if lang == "en" and utype in ("item", "desc", "exercise") and tb.strip():
+            if _quality.source_language_problems(tb, "en"):
+                problems.append(f"单元 {a['file']} 英文译文正文含中文段落")
+            if sb.strip() != tb.strip() and _quality.copied_prose(sb, tb):
+                problems.append(f"单元 {a['file']} 英文译文照搬源文，仅标点、大小写或格式有变化")
+        if lang == "cn" and utype in ("item", "desc", "exercise") and tb.strip():
             for p in _quality.english_residues(tb):
                 problems.append("单元 %s 未翻译：%s" % (a["file"], p))
 

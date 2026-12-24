@@ -192,6 +192,12 @@ def _final_md_name(ch_key, language, chapter_name, name_en=""):
     两套语言规则。故 `language == "en"` 时优先用 chapter_map 的 `name_en`，并在
     兜底处剥掉残留 CJK（宁可短名，也不要跨语种文件名）。
     """
+    if language not in ("cn", "en"):
+        from lib.translation_targets import language as normalize
+        code = normalize(language)
+        name = _final_md_name(ch_key, "en", chapter_name)
+        return name if code == "en" else (_final_md_name(ch_key, "cn", chapter_name)
+                                           if code == "cn" else f"Original-{code}-{name}")
     ordinal = ""
     rest = ""
     # 🔴 无编号附录/补篇（章键 == kind 前缀词 → 序标归空）：文件名一律裸名
@@ -432,7 +438,7 @@ def main():
     argv = [a for a in argv if a != "--no-clean-cjk"]
     merge_all = "--all" in argv
     argv = [a for a in argv if a != "--all"]
-    if len(argv) < 2 and not merge_all:
+    if not argv or (len(argv) < 2 and not merge_all):
         print(__doc__)
         return 2
     ext = argv[0]
@@ -452,15 +458,29 @@ def main():
         # 翻译组（units-translate）对缺 manifest 的章自动跳过（中文源书 / 未派生章）。
         from data.book_structure.book_structure import list_chapter_keys
         fails, done, skipped = [], 0, 0
-        for k in list_chapter_keys(ext):
-            if units_sub != "units" and not os.path.exists(os.path.join(
-                    ext, _ac.OUT_DIR_NAME, units_sub, unit_dir_name(k), "manifest.json")):
-                skipped += 1
-                continue
+        from lib.translation_targets import targets, units_for
+        from check_translate_parity import check_chapter_parity
+        keys = list_chapter_keys(ext)
+        if not keys:
+            print("[merge_units] 缺分章契约")
+            return 2
+        for k in keys:
             try:
-                merge_chapter(ext, k, out_md=None, clean_cjk=clean_cjk, units_sub=units_sub)
-                done += 1
-            except SystemExit as e:
+                sides = [units_sub]
+                if units_sub == "units-translate":
+                    src = Path(ext) / _ac.OUT_DIR_NAME / "units" / unit_dir_name(k) / "manifest.json"
+                    meta = json.loads(src.read_text(encoding="utf-8-sig"))
+                    sides = [units_for(lang) for lang in targets(meta.get("language"))]
+                    if not sides:
+                        skipped += 1
+                        continue
+                    ok, problems = check_chapter_parity(ext, k)
+                    if not ok:
+                        raise SystemExit("；".join(problems[:5]))
+                for side in sides:
+                    merge_chapter(ext, k, out_md=None, clean_cjk=clean_cjk, units_sub=side)
+                    done += 1
+            except (SystemExit, OSError, ValueError) as e:
                 print("[merge_units] %s 拼接失败: %s" % (chapter_label(k), e))
                 fails.append(k)
         if fails:

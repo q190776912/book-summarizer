@@ -1192,8 +1192,6 @@ def run_manual_moves(ext, book_dir, ch_key, moves, setpages, backup, dry_run):
         backup.touch(os.path.join(manifest_dir(ext, ch_key, side), "manifest.json"))
     # 2) 契约搬移（move_whole 逐个）+ 落盘
     for info in infos:
-        f = {"node_key": info["node_key"], "node_type": info["node_type"],
-             "home_key": info["home_key"], "parent_key": info["parent_key"]}
         node = next(n for n in walk_unit_nodes(ch_node)
                     if nk(n) == info["node_key"] and nt(n) == info["node_type"])
         old_parent = next((p for p in old_parents

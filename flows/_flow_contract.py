@@ -20,6 +20,8 @@ import re
 import subprocess
 import sys
 
+from lib.translation_targets import targets, units_for, language
+
 from data.book_structure.book_structure import (
     chapter_label, prime_chapter_kinds, unit_dir_name, chapter_ordinal,
     is_numbered_chapter, chapter_kind)
@@ -60,7 +62,7 @@ RUN_COMMANDS = {
         "按 extract.md 目录决策（分支 A-D）归位 PDF，确定 <book_dir>。"),
     "extract.extract_text": ("cmd",
         # 后台文本提取，断点续跑，纯文本不含图检测
-        "bash launch_pipeline.sh \"{pdf}\""),
+        "bash launch_pipeline.sh \"{pdf}\" --extract-dir \"{extract_dir}\""),
     "extract.mm_repair": ("agent",
         "完整链路 audit → 模式B(--hybrid) → 模式A(视觉) → apply 写回 page_*.json；"
         "见 mm_repair.md。apply 真完成才出 _extraction_done.json。"),
@@ -105,7 +107,7 @@ RUN_COMMANDS = {
         "证据 = 每章单元门控通过。"),
     "write_source.translate_chapters": ("agent",
         "🔴 对应文档步骤 7（源版已在 merge_source 步合并 + 校验通过后，agent 逐个翻译"
-        "单元 + 双重门控；翻译单元按需生成、不分步预派生）：① 先跑 "
+        "单元 + 双重门控；非中英文源另需 units-translate-en 英译单元）：① 先跑 "
         "python flows/write-source/script/init_translate_units.py \"{extract_dir}\" "
         "（初始化 units-translate/ch{N}/manifest.json 清单 + src_hash 快照，不复制正文；"
         "--scaffold 可选补齐源文骨架；内置翻译硬闸：源章 gate_units 未过即拒；中文书跳过）；"
@@ -124,17 +126,13 @@ RUN_COMMANDS = {
         # 🔴 源书层面的图 / 编号 / 公式问题在**翻译之前**暴露，回填修源单元。
         # 🔴 规则3：源版合并 md > MERGED_MD_CHAR_LIMIT 字符必须随即跑
         # tools/split_chapters.py 按节拆分（merge_source 证据复核硬拦，见 merge_source_ok）。
-        "python flows/write-source/script/merge_units.py \"{extract_dir}\" --all && "
-        "python verify/script/verify_chapter.py --all \"{extract_dir}\" \"{book_dir}\""),
-    "write_source.embed_figures": ("cmd",
-        "python flows/script/embed_figures.py \"{book_dir}\""),
+        "python flows/write-source/script/merge_units.py \"{extract_dir}\" --all"),
     "write_source.merge_translation": ("cmd",
         # 文档步骤 8（末步）：拼**翻译语言**单元（--units-dir units-translate），
         # 再全量校验源 + 译两版（--all 一次覆盖两组），exit 0 才算流程完成。
         # 中文书无 units-translate → merge 自动跳过、verify 只校验唯一中文版，语义一致。
         "python flows/write-source/script/merge_units.py \"{extract_dir}\" --all "
-        "--units-dir units-translate && "
-        "python verify/script/verify_chapter.py --all \"{extract_dir}\" \"{book_dir}\""),
+        "--units-dir units-translate"),
 }
 
 
@@ -230,6 +228,11 @@ class physical_evidence:
                 return False, f"{tag}首页非 1（{bad_first}）"
             if bad_gap is not None:
                 return False, f"{tag}page 序列在 {bad_gap} 后断裂"
+            from lib.extraction_state import check_count
+            try:
+                check_count(book_dir, os.path.join(ex, name), len(nums))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, RuntimeError) as err:
+                return False, f"{tag}总页数核验失败：{err}"
         detail = " / ".join("%s1..%d" % (n + " " if n else "", v[-1]) for n, v in dirs)
         return True, "%d 页连续落盘（%d 组：%s）" % (
             sum(len(v) for _, v in dirs), len(dirs), detail)
@@ -266,62 +269,19 @@ class physical_evidence:
         return True, f"{len(chs)} 章"
 
     @staticmethod
-    def _all_pages_marked(extract_dir):
-        pages = glob.glob(os.path.join(extract_dir, "page_*.json"))
-        if not pages:
-            return False
-        for pf in pages:
-            try:
-                data = json.load(open(pf, encoding="utf-8"))
-            except Exception:
-                return False
-            texts = data.get("text", []) + data.get("formulas", [])
-            ok = any(t.get("mm_repaired") or t.get("mm_reviewed")
-                     or t.get("mm_converted") for t in texts if isinstance(t, dict))
-            if not ok and not data.get("MM_UNAVAILABLE"):
-                return False
-        return True
-
-    @staticmethod
     def mm_repair_complete(book_dir, extract_dir):
+        from lib.extraction_state import check_repair
+        from lib.page_dir import volume_dirs
         ex = physical_evidence._extract_dir(book_dir, extract_dir)
-        marker = os.path.join(ex, "_extraction_done.json")
-        if os.path.exists(marker):
-            # 双重校验：manifest 条目全 resolved
-            mpath = os.path.join(ex, "_mm_repair", "manifest.json")
-            if os.path.exists(mpath):
-                try:
-                    m = json.load(open(mpath, encoding="utf-8"))
-                    entries = [e for pg in m.get("pages", {}).values()
-                               for e in pg.get("entries", [])]
-                    total = len(entries)
-                    resolved = sum(1 for e in entries if e.get("resolved"))
-                    if total and resolved < total:
-                        return False, f"manifest 仍 {resolved}/{total} resolved"
-                except Exception as e:
-                    # manifest 损坏时不得谎称「全 resolved」——完成标记仍是
-                    # 权威（设计如此），但证据字符串必须如实说明复核未发生。
-                    return True, (f"MM Repair 完成标记存在；manifest 损坏无法"
-                                  f"复核（{e}），建议重跑 apply 复验")
-            return True, "MM Repair 完成标记存在且 manifest 全 resolved"
-        # 回退物理核对（legacy 书缺 marker 文件但确已完成）：manifest 全 resolved
-        # 且每页有 mm 标记，才算完成；否则如实报缺口（bootstrap 据此拒绝伪造）。
-        mpath = os.path.join(ex, "_mm_repair", "manifest.json")
-        if not os.path.exists(mpath):
-            return False, "缺 _extraction_done.json 且无 manifest 可核对"
-        try:
-            m = json.load(open(mpath, encoding="utf-8"))
-            entries = [e for pg in m.get("pages", {}).values()
-                       for e in pg.get("entries", [])]
-            total = len(entries)
-            resolved = sum(1 for e in entries if e.get("resolved"))
-            if total and resolved < total:
-                return False, f"manifest 仍 {resolved}/{total} resolved"
-        except Exception as e:
-            return False, f"manifest 读取失败: {e}"
-        if not physical_evidence._all_pages_marked(ex):
-            return False, "存在无 mm_repaired/mm_reviewed 标记的页"
-        return True, "物理核对完成（缺 marker 文件，建议 bootstrap 补写）"
+        ok, detail = physical_evidence.pages_all_landed(book_dir, ex)
+        if not ok:
+            return False, detail
+        folders = ([ex] if physical_evidence._page_nums(ex) else []) + volume_dirs(ex)
+        for folder in folders:
+            ok, detail = check_repair(folder)
+            if not ok:
+                return False, f"{folder}: {detail}"
+        return True, f"MM Repair 已核对 {len(folders)} 组页面和修复清单"
 
     @staticmethod
     def config_ok(book_dir, extract_dir):
@@ -510,7 +470,7 @@ class physical_evidence:
     @staticmethod
     def _sec_num(fn):
         """节文件名中的节号（第N章_M_*.md / ChapterN_M_*.md）；合并文件返回 None。"""
-        base = os.path.basename(fn)
+        base = re.sub(r"^Original-[a-z0-9-]+-", "", os.path.basename(fn))
         m = None
         if base.startswith("第") and "章" in base:
             m = re.match(r"^第\d+章_?(\d+(?:\.\d+)*)", base)
@@ -1110,141 +1070,56 @@ class physical_evidence:
 
     @staticmethod
     def _tgt_language(src_lang):
-        """源语言 → 翻译目标语言；中文源（或未知）返回 None = 无翻译阶段。"""
-        return {"en": "cn"}.get((src_lang or "").lower())
+        """Legacy callers need only the first target. All gates iterate targets()."""
+        return next(iter(targets(src_lang)), None)
+
+    @staticmethod
+    def _check_translations(book_dir, extract_dir, deep):
+        """Use the same set of required targets for audit, mark and final merge."""
+        ex = physical_evidence._extract_dir(book_dir, extract_dir)
+        keys = _chapter_map_keys(ex)
+        if not keys:
+            return False, "缺 chapter_map.json（config 步未完成）"
+        total = 0
+        for k in keys:
+            src = physical_evidence._src_manifest(ex, k)
+            if not src:
+                return False, f"{chapter_label(k)} 缺源 units/manifest.json"
+            try:
+                languages = targets(src.get("language"))
+                for lang in languages:
+                    folder = os.path.join(ex, "book_structure", units_for(lang), unit_dir_name(k))
+                    with open(os.path.join(folder, "manifest.json"), encoding="utf-8-sig") as f:
+                        manifest = json.load(f)
+                    if manifest.get("language", None if deep else lang) != lang or not manifest.get("units"):
+                        return False, f"{folder} 缺单元或目标语言错误"
+                    for u in manifest["units"]:
+                        if not os.path.isfile(os.path.join(folder, u["file"])):
+                            return False, f"{folder} 缺译文单元文件 {u['file']}"
+                    total += 1
+                if deep and languages:
+                    from gate_units import gate_chapter
+                    from check_translate_parity import check_chapter_parity
+                    for lang in languages:
+                        ok, detail = gate_chapter(ex, k, units_sub=units_for(lang))
+                        if not ok:
+                            return False, detail
+                    ok, detail = check_chapter_parity(ex, k)
+                    if not ok:
+                        return False, "；".join(detail[:5])
+            except Exception as error:
+                return False, f"{chapter_label(k)} 翻译核验失败：{error}"
+        if not total:
+            return True, "中文源书：无翻译阶段，全部章跳过"
+        return True, f"{total} 组译稿" + ("门控与同构通过" if deep else "文件齐备")
 
     @staticmethod
     def translate_chapters_present(book_dir, extract_dir):
-        """轻量「产物在位」判据：需翻译的每章有 units-translate/manifest.json 且所列单元文件在盘。
-
-        与 ``write_chapters_present`` 同理——只查文件在位，不重跑源/译门控与 1:1 同构闸
-        （那是 ``translate_chapters_ok`` 与本步 ``verify`` 的职责；大书重跑同构闸需数分钟）。
-        中文源书（无目标语言）自动通过，与深度判据同语义。
-        """
-        ex = physical_evidence._extract_dir(book_dir, extract_dir)
-        keys = _chapter_map_keys(ex)
-        if not keys:
-            return False, "缺 chapter_map.json（config 步未完成）"
-        no_src, missing_manifest, missing_files, skip, total = [], [], [], 0, 0
-        for k in keys:
-            src = physical_evidence._src_manifest(ex, k)
-            if src is None:
-                no_src.append(k)
-                continue
-            if physical_evidence._tgt_language(src.get("language")) is None:
-                skip += 1
-                continue
-            td = os.path.join(ex, "book_structure", "units-translate", unit_dir_name(k))
-            mp = os.path.join(td, "manifest.json")
-            if not os.path.exists(mp):
-                missing_manifest.append(k)
-                continue
-            try:
-                manifest = json.load(open(mp, encoding="utf-8"))
-            except Exception:
-                missing_manifest.append(k)
-                continue
-            for u in manifest.get("units") or []:
-                f = u.get("file")
-                if not f:
-                    continue
-                total += 1
-                if not os.path.exists(os.path.join(td, f)):
-                    missing_files.append("%s/%s" % (unit_dir_name(k), f))
-        if no_src:
-            return False, f"{len(no_src)} 章缺源 units/manifest.json: {no_src[:4]}"
-        if missing_manifest:
-            return False, f"{len(missing_manifest)} 章缺 units-translate/manifest.json: {missing_manifest[:4]}"
-        if missing_files:
-            return False, f"缺 {len(missing_files)} 个译文单元文件: {missing_files[:4]}"
-        note = f"；{skip} 章中文源无翻译阶段" if skip else ""
-        return True, (f"{len(keys) - skip} 章 {total} 个译文单元文件齐备"
-                      f"（轻量在位复核，未重跑门控/同构闸）{note}")
+        return physical_evidence._check_translations(book_dir, extract_dir, False)
 
     @staticmethod
     def translate_chapters_ok(book_dir, extract_dir):
-        """翻译证据 = ① 翻译清单已初始化（units-translate/ch{N}/manifest.json，
-        由翻译步内 init_translate_units.py 生成——元数据 + src_hash，不复制正文）；
-        ② 🔴 源单元全部修正完成（源门控通过——源先于译，源没修好译文必作废）
-        ＋翻译单元门控通过（同一套单元质量校验）；
-        ③ 1:1 同构闸 check_translate_parity 通过（漏译/漏公式/漏图/漏编号在此拦截）。
-
-        中文源书（无翻译阶段）自动通过。
-        """
-        ex = physical_evidence._extract_dir(book_dir, extract_dir)
-        keys = _chapter_map_keys(ex)
-        if not keys:
-            return False, "缺 chapter_map.json（config 步未完成）"
-        todo, skip, no_src = [], [], []
-        for k in keys:
-            src = physical_evidence._src_manifest(ex, k)
-            if src is None:
-                no_src.append(k)
-                continue
-            tgt = physical_evidence._tgt_language(src.get("language"))
-            if tgt is None:
-                skip.append(k)
-                continue
-            todo.append(k)
-        if no_src:
-            return False, (f"{len(no_src)} 章缺源 units/manifest.json"
-                           f"（先完成 draft + write_chapters 步）: {no_src[:4]}")
-        if not todo:
-            return True, "中文源书：无翻译阶段，全部章跳过"
-        gate_fail, parity_fail = [], []
-        for k in todo:
-            # 🔴 源先于译：源单元未全部修正完成（源门控未通过）→ 翻译证据不成立。
-            # 与 gate_units 翻译前置硬闸同判据（此处为轻量 _units_gate_ok 口径）。
-            src_dir = os.path.join(ex, "book_structure", "units", unit_dir_name(k))
-            try:
-                src_manifest = json.load(open(os.path.join(src_dir, "manifest.json"),
-                                             encoding="utf-8"))
-            except Exception:
-                gate_fail.append((k, "源 units/manifest.json 缺失或非法——翻译禁止开始"))
-                continue
-            ok_src, src_prob = physical_evidence._units_gate_ok(src_dir, src_manifest, ch_key=k)
-            if not ok_src:
-                gate_fail.append((k, "源单元未全部修正完成（源门控未通过）——先修好源单元"
-                                     "再翻译/重派生: " + (src_prob[0] if src_prob else "")))
-                continue
-            tdir = os.path.join(ex, "book_structure", "units-translate", unit_dir_name(k))
-            tmanifest_path = os.path.join(tdir, "manifest.json")
-            if not os.path.exists(tmanifest_path):
-                gate_fail.append((k, "缺 units-translate/manifest.json"
-                                      "（先跑 init_translate_units.py 初始化清单）"))
-                continue
-            try:
-                tmanifest = json.load(open(tmanifest_path, encoding="utf-8"))
-            except Exception:
-                gate_fail.append((k, "units-translate manifest 非法 JSON"))
-                continue
-            ok_g, gprob = physical_evidence._units_gate_ok(tdir, tmanifest,
-                                                           ch_key=k,
-                                                           translation=True)
-            if not ok_g:
-                gate_fail.append((k, gprob[0] if gprob else "翻译单元门控未通过"))
-                continue
-            # 1:1 同构闸（子进程解耦，复用与 CLI 同一脚本）
-            script = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)),
-                "write-source", "script", "check_translate_parity.py")
-            try:
-                rc = subprocess.call([sys.executable, script, ex, k])
-            except Exception as e:
-                parity_fail.append((k, f"parity 执行异常: {e}"))
-                continue
-            if rc != 0:
-                parity_fail.append((k, "check_translate_parity 未通过"
-                                      "（漏译/漏公式/漏图/漏编号，按输出逐项修复）"))
-        if gate_fail:
-            k, prob = gate_fail[0]
-            return False, (f"{len(gate_fail)} 章翻译单元门控未通过"
-                           f"（gate_units --units-dir units-translate）: {chapter_label(k)} {prob}")
-        if parity_fail:
-            k, prob = parity_fail[0]
-            return False, f"{len(parity_fail)} 章 1:1 同构闸未通过: {chapter_label(k)} {prob}"
-        return True, (f"{len(todo)} 章翻译清单就绪 + 门控 + 同构闸全部通过"
-                      f"（tag/图片/编号项与源单元 1:1）")
+        return physical_evidence._check_translations(book_dir, extract_dir, True)
 
     @staticmethod
     def _md_group_lang(book_dir, key, lang):
@@ -1267,6 +1142,9 @@ class physical_evidence:
             else:
                 pats = (["附录.md", "附录_*.md"] if lang == "cn"
                         else ["Appendix.md", "Appendix_*.md"])
+        if lang not in ("cn", "en"):
+            pats = [f"Original-{lang}-{p}" for p in pats]
+        pats += [p.replace("_*.md", ".md") for p in pats if p.endswith("_*.md")]
         files = []
         for p in pats:
             files.extend(glob.glob(os.path.join(book_dir, p)))
@@ -1392,13 +1270,13 @@ class physical_evidence:
         for k in keys:
             src = physical_evidence._src_manifest(ex, k)
             if src is None:
-                degraded.append(k)
-                continue
+                return False, f"{chapter_label(k)} 缺源 manifest，无法判断交付语言"
             src_lang = (src.get("language") or "cn").lower()
-            tgt_lang = physical_evidence._tgt_language(src_lang)
+            src_lang = language(src_lang)
             groups = [(src_lang, physical_evidence._md_group_lang(book_dir, k, src_lang))]
-            if want_tgt and tgt_lang:
-                groups.append((tgt_lang, physical_evidence._md_group_lang(book_dir, k, tgt_lang)))
+            if want_tgt:
+                for target in targets(src_lang):
+                    groups.append((target, physical_evidence._md_group_lang(book_dir, k, target)))
             _is_num = chapter_kind(k) == 1
             for lang, md_files in groups:
                 if not md_files:
@@ -1507,6 +1385,9 @@ class physical_evidence:
         keys = _chapter_map_keys(ex)
         if not keys:
             return False, "缺 chapter_map.json（config 步未完成）"
+        ok, detail = physical_evidence.translate_chapters_ok(book_dir, ex)
+        if not ok:
+            return False, detail
         ok, detail = physical_evidence._merge_present_ok(book_dir, ex, keys, want_tgt=True)
         if not ok:
             return False, detail
@@ -1571,38 +1452,20 @@ def _chapter_map_keys(extract_dir):
     cm = os.path.join(extract_dir, "chapter_map.json")
     if not os.path.exists(cm):
         return []
+    from data.chapter_map.chapter_map import iter_chapter_records, load_chapter_map_raw
     try:
-        d = json.load(open(cm, encoding="utf-8"))
-    except Exception:
+        raw = load_chapter_map_raw(cm)
+        if isinstance(raw, list):
+            raw = {"chapters": raw}
+        if isinstance(raw.get("ch"), list) and "chapters" not in raw:
+            raw = {"chapters": raw["ch"]}
+        if isinstance(raw.get("chapters"), list):
+            raw["chapters"] = [dict(c, num=c.get("num", c.get("ch", c.get("chapter", c.get("n")))))
+                               if isinstance(c, dict) else {"num": c} for c in raw["chapters"]]
+        keys = [c["num_str"] for c in iter_chapter_records(raw)]
+        return sorted(keys, key=lambda k: (0, int(k)) if k.isdigit() else (1, k))
+    except (ValueError, TypeError, AttributeError, KeyError, OSError):
         return []
-    if isinstance(d, dict):
-        chs = d.get("chapters") or d.get("ch")
-        if chs is None:
-            if d and all(isinstance(v, dict) for v in d.values()):
-                chs = list(d.values())
-                keys = []
-                for k in d.keys():
-                    if k.isdigit():
-                        keys.append(k)
-                if keys:
-                    return sorted(keys, key=lambda x: int(x))
-            return []
-        keys = []
-        for c in chs:
-            n = (c.get("num", c.get("ch", c.get("chapter", c.get("n"))))
-                 if isinstance(c, dict) else c)
-            if n is not None:
-                keys.append(str(n))
-        return sorted(keys, key=lambda x: (int(x) if x.isdigit() else 10**9))
-    if isinstance(d, list):
-        keys = []
-        for c in d:
-            n = (c.get("num", c.get("ch", c.get("chapter", c.get("n"))))
-                 if isinstance(c, dict) else c)
-            if n is not None:
-                keys.append(str(n))
-        return keys
-    return []
 
 
 EVIDENCE = {
@@ -1624,7 +1487,9 @@ EVIDENCE = {
 
 def check_evidence(flow, step, book_dir, extract_dir):
     """返回 (ok, detail)。无证据函数的步返回 (True, 'agent 自证')。"""
-    fn = EVIDENCE.get(f"{flow}.{step}")
+    if f"{flow}.{step}" not in EVIDENCE:
+        return False, f"未知流程步骤 {flow}.{step}"
+    fn = EVIDENCE[f"{flow}.{step}"]
     if fn is None:
         return True, "agent 自证（环境/手填步骤）"
     return fn(book_dir, extract_dir)
@@ -1657,7 +1522,9 @@ PRESENCE_EVIDENCE = {
 
 def check_presence(flow, step, book_dir, extract_dir):
     """与 ``check_evidence`` 同签名的轻量版；无谓词的步返回 (True, 'agent 自证')。"""
-    fn = PRESENCE_EVIDENCE.get(f"{flow}.{step}")
+    if f"{flow}.{step}" not in PRESENCE_EVIDENCE:
+        return False, f"未知流程步骤 {flow}.{step}"
+    fn = PRESENCE_EVIDENCE[f"{flow}.{step}"]
     if fn is None:
         return True, "agent 自证（环境/手填步骤）"
     return fn(book_dir, extract_dir)

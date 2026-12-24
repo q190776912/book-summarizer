@@ -76,6 +76,13 @@ NAMED_SEC_RE = re.compile(r'^##(?!#)\s+§(?:\s*\d+[A-Za-z]+\s+|\s+)(\D[^\n]*?)\s
 H1_RE = re.compile(r'^#\s+')
 
 
+def _chapter_prefix(num, lang):
+    if lang == 'zh':
+        return f"第{num}章_"
+    tag = "" if lang == "en" else f"Original-{lang}-"
+    return f"{tag}Chapter{num}_"
+
+
 def chapter_num_from_filename(fn):
     """返回 (章号 int, 语言 'zh'/'en')；无法识别或属已拆分的节文件则返回 (None, None)。"""
     m = re.match(r'^第(\d+)章', fn)
@@ -84,12 +91,12 @@ def chapter_num_from_filename(fn):
         if re.match(r'^_?\d', rest):       # 已拆分的节文件：第N章_M...（新）/ 第N章M...（旧），跳过
             return None, None
         return int(m.group(1)), 'zh'
-    m = re.match(r'^Chapter(\d+)', fn)
+    m = re.match(r'^(?:Original-([a-z0-9-]+)-)?Chapter(\d+)', fn)
     if m:
         rest = fn[m.end():]
         if re.match(r'^_\d+', rest):       # 已拆分的英文节文件：ChapterN_M.xxx，跳过
             return None, None
-        return int(m.group(1)), 'en'
+        return int(m.group(2)), m.group(1) or 'en'
     return None, None
 
 
@@ -209,7 +216,7 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
             content.extend(intro)
         content.extend(buckets[k])
         out = '\n'.join(content).rstrip('\n') + '\n'
-        fname = f"第{num}章_{key}_{sname}.md" if lang == 'zh' else f"Chapter{num}_{key}_{sname}.md"
+        fname = _chapter_prefix(num, lang) + f"{key}_{sname}.md"
         outpath = os.path.join(os.path.dirname(path), fname)
         plan.append(fname)
         if not dry_run:
@@ -224,7 +231,7 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
     # 与本轮所写不同名、且内容与本轮所写逐字相同的残档，移入
     # `<book>/_extract/_superseded_split_md/<日期>/`（**移动不删**，可回滚）；
     # 内容不同者一律保留并打印告警——那意味着正文真的分叉了，须人工裁决。
-    prefix = f"第{num}章_" if lang == 'zh' else f"Chapter{num}_"
+    prefix = _chapter_prefix(num, lang)
     stems = {prefix + key + '_' for (key, _sn) in order}
     superseded, diverged = [], []
     book_dir = os.path.dirname(path)
@@ -420,57 +427,31 @@ def main():
         m2, k2 = reconcile_merged_files(book_dir, dry_run=args.dry_run)
         sys.exit(1 if (k1 + k2) else 0)
 
-    chinese, english = {}, {}
-    sections = {}       # 章号 -> {'zh': bool, 'en': bool}：该语言是否已有节文件（曾拆分过）
+    merged, sections = {}, set()
     for fn in os.listdir(book_dir):
         if not fn.endswith('.md'):
             continue
         num, lang = chapter_num_from_filename(fn)
         if num is not None:
-            (chinese if lang == 'zh' else english)[num] = os.path.join(book_dir, fn)
+            merged.setdefault(num, []).append((lang, os.path.join(book_dir, fn)))
             continue
-        # 节文件：第N章_M...（zh，旧式无下划线亦兼容）/ ChapterN_M...（en），识别其章号与语言
-        m = re.match(r'^第(\d+)章_?\d', fn)
-        lang2 = 'zh'
-        if not m:
-            m = re.match(r'^Chapter(\d+)_\d', fn)
-            lang2 = 'en'
-        if m:
-            snum = int(m.group(1))
-            sections.setdefault(snum, {})[lang2] = True
+        match = re.match(r'^(?:第(\d+)章_?|(?:Original-[a-z0-9-]+-)?Chapter(\d+)_)\d', fn)
+        if match:
+            sections.add(int(match[1] or match[2]))
 
-    all_nums = sorted(set(chinese) | set(english) | set(sections))
-    if not all_nums:
-        print("未发现任何 第*章 / Chapter* 文件。")
-        return
-
-    print(f"阈值 = {args.threshold} 字符；扫描到章号: {all_nums}")
     any_split = False
-    for num in all_nums:
-        zh = chinese.get(num)
-        en = english.get(num)
-        zh_len = len(open(zh, encoding='utf-8').read()) if zh else 0
-        en_len = len(open(en, encoding='utf-8').read()) if en else 0
-        # 章级配对触发：任一语言超阈值 → 两种语言都拆；若该章已有任一节文件
-        # （上次运行已拆过）但某语言仍留合并文件，也补拆以保持配对一致。
-        over = zh_len > args.threshold or en_len > args.threshold
-        pair = (zh and sections.get(num, {}).get('en')) or (en and sections.get(num, {}).get('zh'))
-        if over or pair:
-            any_split = True
-            reason = "任一超过阈值，两种语言都拆" if over else "配对语言已拆，补拆剩余合并文件"
-            print(f"章 {num}: 中={zh_len} 英={en_len} -> {reason}")
-            if zh:
-                w = split_one_file(zh, args.threshold, num, 'zh', args.dry_run, force=True)
-                if w and not args.dry_run and not args.keep:
-                    os.remove(zh)
-                    print(f"  [已删除源文件] {os.path.basename(zh)}")
-            if en:
-                w = split_one_file(en, args.threshold, num, 'en', args.dry_run, force=True)
-                if w and not args.dry_run and not args.keep:
-                    os.remove(en)
-                    print(f"  [已删除源文件] {os.path.basename(en)}")
-        else:
-            print(f"章 {num}: 中={zh_len} 英={en_len} -> 未超阈值，跳过")
+    for num, editions in sorted(merged.items()):
+        over = any(len(Path(f).read_text(encoding="utf-8")) > args.threshold for _, f in editions)
+        if not over and num not in sections:
+            continue
+        if len({lang for lang, _ in editions}) != len(editions):
+            raise SystemExit(f"第 {num} 章同一语言存在多个合并稿，请先 --reconcile")
+        any_split = True
+        for lang, filename in editions:
+            written = split_one_file(filename, args.threshold, num, lang, args.dry_run, force=True)
+            if written and not args.dry_run and not args.keep:
+                os.remove(filename)
+                print(f"  [已删除源文件] {os.path.basename(filename)}")
 
     if not any_split:
         print("没有超过阈值的章节，无需拆分。")

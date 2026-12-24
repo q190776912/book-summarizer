@@ -96,7 +96,11 @@ python data/repairs/repairs.py "<_extract>/_mm_repair" "<_extract>" --base "<_ex
 python flows/extract/mm_repair/script/mm_repair_apply.py      "<_extract>"
 ```
 
-**收官后返修（高分错读）**：审计只按置信度阈值捞条目，OCR「读得很自信但读错」的块永远进不了 repair 闭环。此类缺陷必须用 `--recheck` 指认，🔴 **绝不手改 `page_*.json`**（会绕过 `mm_repaired` / `text_ocr` 溯源标记）。指认项无视阈值与 `prev_resolved` 并入本轮 manifest，随后照常写 `repairs.json` + `apply`：
+**写回前检查**　先用 `mm_repair_apply.py <extract_dir> --dry` 核对裁决。空白修正、空对象、空列表、字段不全的分段、冲突裁决以及与审计原值不符的条目都会阻止整批写回。转换会改变条目索引，须先裁决该页所有待处理项。修正值与原值相同时按已复核记录。若原件确实无法辨认，按规则使用 `unavailable`。
+
+**并行提取**　审计自动跳过本轮 OCR 尚未确认的页。提取结束后，确认清单的 `ocr_run` 与本轮匹配、`audited_pages` 覆盖全册，再运行 apply。旧批次审计无法证明新页已经复核。
+
+**收官后返修（高分错读）**　用 `--recheck` 指认，保留原始 OCR 和全书裁决。指认项无视阈值与 `prev_resolved`，重新进入待审清单。此时原完成标记失效，需用 `--repairs` 指定单独的返修文件，避免重放原裁决。
 
 ```powershell
 python flows/extract/mm_repair/script/mm_repair_audit.py "<pdf>" "<_extract>" --recheck '[{"page":484,"key":"text:33","why":"印面 10⁻⁸/20 ≈ 0.4，OCR 丢上标读成 10-8/20，score 0.98"}]'

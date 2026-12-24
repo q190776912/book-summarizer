@@ -4,7 +4,7 @@
 这是 BEST-EFFORT 检测，明确标注「需人工核对」，不声称自动正确。
 
 用法：
-    python config/verify_config/make_config.py <extract_dir> [--force]
+    python config/verify_config/make_config.py <extract_dir> [--force] [--language fr]
     python config/verify_config/make_config.py <extract_dir> --set-formula <ch|appendix|supplement> \
         --formula-type <码> --formula-scope <1|2|3> [--formula-bare-number true|false] --evidence <印面>
 
@@ -99,7 +99,7 @@ from lib.numbering import is_fig_label_name as _is_fig_kw  # SSOT（与 figure_i
 from lib.ordinal_styles import OrdinalStyle
 from lib.page_dir import resolve_page_dir  # 多册书页目录唯一真源（见 `_special_page_files`）
 from verify_config import (ORDINAL_LANGUAGE_DEFAULT,
-                           ORDINAL_APP, ORDINAL_APP2, ORDINAL_HUM,
+                           ORDINAL_APP, ORDINAL_APP2, ORDINAL_HUM, ORDINAL_ALNUM,
                            SCOPE_BOOK, SCOPE_CHAPTER,
                            APPENDIX_NAME_RE, SUPPLEMENT_NAME_RE,
                            MAP_KEY_SPECIAL_SAME_STYLE)
@@ -640,7 +640,8 @@ def _build_label_heading_regexes(letter_chapter=False):
                    r'|[A-Za-z](?=[.\-–·／/．－〜]\d)[\d.\-–·/．－〜]*)')
             label_alt = r'(?:' + label_alt + r')(?:es|s)?'
         else:
-            num = r'\d[\d.\-–·/．－〜]*'
+            num = (r'(?:\d{1,2}(?-i:[A-Z])[.\-–·/．－〜]\d+(?!\d|[.\-–·/．－〜]\d)'
+                   r'|\d[\d.\-–·/．－〜]*)')
         rx = re.compile(
             r'(' + label_alt + r')\s*(' + num + r')'
             r'|(' + num + r')\s+(' + label_alt + r')',
@@ -705,6 +706,8 @@ def _parse_comps(numstr, letter_chapter=False):
     parts = [p for p in SEP_SPLIT_RE.split(numstr) if p]
     if not parts:
         return None
+    if len(parts) == 2 and re.fullmatch(r'\d{1,2}[A-Z]', parts[0]) and parts[1].isdigit():
+        return parts[0], int(parts[1])
     if letter_chapter and parts[0][:1].isalpha():
         head, rest = parts[0][0].upper(), parts[0][1:]
         comps: List = [head]
@@ -1848,7 +1851,7 @@ def _refine_book_scope(extract_dir, ordinal_arr):
     return ordinal_arr, notes
 
 
-def _detect_ordinal_from_pages(extract_dir, pages=None, letter_chapter=False):
+def _detect_ordinal_from_pages(extract_dir, pages=None, letter_chapter=False, alnum_groups=None):
     """Full-scan EVERY page_*.json and (a) vote on the numbering FAMILY and
     (b) detect which entry-type labels appear as numbered headings, then GROUP
     them by whether they share ONE ascending counter.
@@ -1928,6 +1931,8 @@ def _detect_ordinal_from_pages(extract_dir, pages=None, letter_chapter=False):
                         numstr, lab_txt = m.group(3), m.group(4)
                     prefix = block[:m.start()]
                     tail = block[m.end():]
+                    if numstr.endswith((".", "．")) and tail[:1].isspace():
+                        tail = "." + tail
                     # skip cross-references ('见 定义 1.5-3') and prose ('定理 2.1 的证明')
                     if _is_crossref_prefix(prefix) or not _is_header_boundary(tail):
                         continue
@@ -1958,6 +1963,14 @@ def _detect_ordinal_from_pages(extract_dir, pages=None, letter_chapter=False):
     #    now elects 2, a cn3lab book elects 3 (bare `C.S-N` key — per-label counters
     #    are no longer distinguished at the family level), exactly as the user-directed
     #    clean migration accepts.
+    # A mixed book has two independent counters even when the labels coincide.
+    alnum = [h for h in headings if re.fullmatch(r'\d+[A-Z]', str(h[2][0]))]
+    if alnum and any(len(c) == 2 and isinstance(c[0], int) for _, _, c in headings):
+        if alnum_groups is not None:
+            alnum_groups.extend(_group_headings_by_counter(alnum, 2))
+        ordinary = [(h, t) for h, t in zip(headings, heading_texts) if not isinstance(h[2][0], str)]
+        headings = [h for h, _ in ordinary]
+        heading_texts = [t for _, t in ordinary]
     style = OrdinalStyle.detect_style(heading_texts)
     family = style.code if style is not None else None
     # chapter_map may declare a code the page scan still cannot separate
@@ -2599,7 +2612,7 @@ def _special_page_files(extract_dir, chapters):
 
 
 def _build_config_dict(extract_dir, cfg_path, *, letter_chapter=False,
-                      is_appendix=False, pages=None, section_key="ch"):
+                      is_appendix=False, pages=None, section_key="ch", source_language=None):
     """Detection + assembly for ONE book-config (main / appendix / supplement).
 
     Shared by `main()` (the mandatory `verify_config.json` "ch" sub-config) and
@@ -2616,17 +2629,24 @@ def _build_config_dict(extract_dir, cfg_path, *, letter_chapter=False,
     map-format nesting (latest schema) round-trips zero-regression instead of
     dropping the Figure group.
     """
+    alnum_groups = []
     family, groups, lang, cm_chapter_first = _detect_ordinal_from_pages(
-        extract_dir, pages=pages, letter_chapter=letter_chapter)
+        extract_dir, pages=pages, letter_chapter=letter_chapter, alnum_groups=alnum_groups)
     ordinal = family
     language = (lang if lang
                 else (ORDINAL_LANGUAGE_DEFAULT.get(ordinal, 'cn')
                       if ordinal is not None else 'cn'))
+    previous_lang = _load_old_section_cfg(cfg_path, section_key).get("language")
+    if source_language:
+        language = source_language
+    elif previous_lang and previous_lang not in ("cn", "en"):
+        from lib.translation_targets import language as normalize_language
+        language = normalize_language(previous_lang)
     depth = ordinal_depth(ordinal)
     formula_cfg = detect_formula(extract_dir, pages=pages)
     # scope: 三级（type 3）与附录字母章位三级（13）按「节」重置 → scope=3；
     # 其余（单级 1 / 两级 2 / vakil 8 / hum 12 / 附录两级 14）按章重置 → 2。
-    SCOPE_BY_TYPE = {1: 2, 2: 2, 3: 3, 8: 2, 12: 2, 13: 3, 14: 2}
+    SCOPE_BY_TYPE = {1: 2, 2: 2, 3: 3, 8: 2, 12: 2, 13: 3, 14: 2, ORDINAL_ALNUM: 3}
     ordinal_arr = []
     if ordinal is not None:
         if is_appendix:
@@ -2729,6 +2749,13 @@ def _build_config_dict(extract_dir, cfg_path, *, letter_chapter=False,
         ordinal_arr, _sc_notes = ordinal_arr, []
     ordinal_arr, _rp_notes = _repaste_old_scopes(cfg_path, ordinal_arr, section_key)
     ordinal_arr, _pt_notes = _repaste_old_partition(cfg_path, ordinal_arr, section_key)
+    if ordinal == ORDINAL_ALNUM:
+        alnum_groups = groups
+    for names in alnum_groups:
+        known = {n for g in ordinal_arr if g["type"] == ORDINAL_ALNUM for n in g["name"]}
+        fresh = [n for n in names if n not in known]
+        if fresh:
+            ordinal_arr.append({"type": ORDINAL_ALNUM, "name": fresh, "scope": 3})
     for _n in _sc_notes + _rp_notes + _pt_notes:
         print(f"[make_config] 计数器边界：{_n}")
     config = {
@@ -2963,7 +2990,7 @@ def _repaste_old_partition(cfg_path, ordinal_arr, section_key="ch"):
     return out, notes
 
 
-def _generate_special_verify_configs(extract_dir):
+def _generate_special_verify_configs(extract_dir, source_language=None):
     """Generate appendix/supplement sub-configs (letter-chapter convention) by
     scanning EACH kind's page range independently.
 
@@ -3000,7 +3027,7 @@ def _generate_special_verify_configs(extract_dir):
         cfg, family, groups, ordinal, depth = _build_config_dict(
             extract_dir, os.path.join(extract_dir, 'verify_config.json'),
             letter_chapter=True, is_appendix=True, pages=pages,
-            section_key=key)
+            section_key=key, source_language=source_language)
         if not ordinal or ordinal not in (ORDINAL_APP, ORDINAL_APP2):
             # 该类页区间**已扫描**且未检出字母章位体例 → 本书该类与正文同体例。
             # 不产出与主配置等价的冗余子配置，但必须把这一裁决落账，否则
@@ -3355,6 +3382,14 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if '--set-formula' in args:
         return _cli_set_formula(args)
+    import argparse
+    from lib.translation_targets import language as normalize_language
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--language", type=normalize_language)
+    try:
+        ns, args = parser.parse_known_args(args)
+    except SystemExit:
+        return 2
     force = '--force' in args
     pos = [a for a in args if not a.startswith('-')]
     if not pos:
@@ -3368,6 +3403,9 @@ def main(argv=None):
 
     cfg_path = os.path.join(extract_dir, 'verify_config.json')
     if os.path.exists(cfg_path) and not force:
+        if ns.language and ns.language != _load_old_section_cfg(cfg_path, "ch").get("language"):
+            print("[make_config] 已有配置，修改语言须带 --force。")
+            return 2
         _upgrade_missing_special_keys(extract_dir, cfg_path)
         return 0
 
@@ -3415,11 +3453,12 @@ def main(argv=None):
     # AND the book's language (derived from which label forms were seen).
     # Labels that ascend together share ONE group; labels with an independent
     # counter get their OWN group — that is what the `ordinal` ARRAY is for.
-    config, family, groups, ordinal, depth = _build_config_dict(extract_dir, cfg_path)
+    lang_args = {"source_language": ns.language} if ns.language else {}
+    config, family, groups, ordinal, depth = _build_config_dict(extract_dir, cfg_path, **lang_args)
 
     # 🔴 附录 / 补篇子配置：分别按 chapter_map 的 kind 扫对应页区间生成（字母章位
     # 体例），Supplement 与 Appendix 分别落键，绝不混称。缺某一类则回退主配置。
-    special = _generate_special_verify_configs(extract_dir)
+    special = _generate_special_verify_configs(extract_dir, **lang_args)
 
     # ---- 组装外层 map：{"ch": 正文, "appendix": 附录, "supplement": 补篇} ----
     out_map = {"ch": config}

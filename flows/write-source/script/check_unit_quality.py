@@ -599,7 +599,7 @@ def paired_source_body(units_dir, unit_file):
     if not units_dir or not unit_file:
         return None
     _abs = os.path.abspath(units_dir)
-    if os.path.basename(os.path.dirname(_abs)) != "units-translate":
+    if os.path.basename(os.path.dirname(_abs)) not in ("units-translate", "units-translate-en"):
         return None
     src_path = os.path.join(os.path.dirname(os.path.dirname(_abs)),
                             "units", os.path.basename(_abs), unit_file)
@@ -703,6 +703,15 @@ def _en_word_run(text):
 
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{%d,}"
                          % _SOURCE_CJK_RUN_MIN)
+
+
+def copied_prose(source, target):
+    """Ignore typographic edits to prose, but allow identical formulas and names."""
+    def words(text):
+        text = re.sub(r"<!--[\s\S]*?-->|<[^>\n]+>|\$\$[\s\S]*?\$\$|\$[^$\n]*\$", " ", text)
+        return re.findall(r"[^\W\d_]+", text.casefold())
+    tokens = words(source or "")
+    return len(tokens) >= 4 and tokens == words(target or "")
 
 
 def source_language_problems(body, language):
@@ -1830,6 +1839,8 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
     #     步骤 6 译文层。Shafarevich《Basic AG 1》I 实测 119 个源单元正文写成中文
     #     （并行写手批次各自理解「压缩散文」所致），而本库此前只有反方向闸门，
     #     源侧零拦截 → 双语产物从源头失真。language=None / 中文 → 不跑。
+    if translation and source_language == "en" and copied_prose(src_body, body_clean):
+        all_problems.append("英文译文照搬源文，仅标点、大小写或格式有变化")
     for p in source_language_problems(body_clean, source_language):
         all_problems.append(p)
 

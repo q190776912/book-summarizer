@@ -1398,7 +1398,7 @@ def _mode_for_ordinal(ordinal, language=None):
     # EN book (e.g. Vakil, ordinal=8 / 3 + language=en) numbers western-style
     # (number-first, N.S.item) and must use the `three-level` parser, NOT the
     # `cn` parser (which expects Chinese labels like 定义1.4.1).
-    if language == 'en':
+    if language and language not in ('cn', 'zh'):
         return 'three-level' if depth >= 3 else 'two-level'
     if language == 'cn':
         return 'cn'

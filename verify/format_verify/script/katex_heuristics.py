@@ -431,8 +431,6 @@ def _fence_looks_like_math(content):
     if any(tok in content for tok in _FENCE_MATH_TOKENS):
         return True
     return False
-import re
-import html
 
 # Pass 1k: Markdown emphasis crossing a $...$ math span.
 #

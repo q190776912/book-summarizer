@@ -285,7 +285,10 @@
      `.md`**（`--dry-run` 报告、`--apply` 写盘、幂等），改完**重跑 (a) 拼接 → (c) 校验**，
      直至源版 `exit 0`。源版未过 = 严禁进入步骤 7 翻译（`translate_chapters` 的源章门控
      + `merge_source` 证据双重把关）。
-7. **agent 逐个翻译单元 + 双重门控（agent 核心步；看一个源单元就产出一个对应翻译单元，不分步预派生；英文书适用，中文书自动跳过）**
+   - 非中英文教材在生成配置时用 `make_config.py <extract_dir> --language fr` 指定源语言代码（示例为法语）。更新已有配置时加 `--force`，此后重建会沿用已指定的非中英文语言。原稿按 Original-fr-ChapterN_*.md 命名。初始化会同时建立 units-translate（中译）和 units-translate-en（英译），两套逐单元翻译，分别运行 gate_units，并用 check_translate_parity 同时核对。末步合并自动覆盖两套。
+   - 源单元有修改时，常规初始化保留旧快照。用 init_translate_units.py --force 保留译文正文并把过期单元退回 DRAFT，重译后再标 DONE。重拆前检查清单，旧单元保存在 _extract/_draft_backups。
+
+7. **agent 逐个翻译单元 + 双重门控（agent 核心步；看一个源单元就产出一个对应翻译单元，不分步预派生；外语书适用，中文书自动跳过）**
    - 🔴 前置：源版已在步骤 6 拼接 + 校验通过（源单元定稿），本步翻译蓝本是**已改对的源
      单元定稿**，不会把步骤 5 的成果退回 OCR 噪声。
    - **(a) 🔴 初始化翻译清单（脚本，不复制正文）**：翻译单元**按需生成**，先让脚本建立

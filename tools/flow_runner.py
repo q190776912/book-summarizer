@@ -195,6 +195,12 @@ def cmd_mark(book_dir, flow, step, extract_dir=None):
         print(f"✘ 拒绝标记 {flow}.{step}：不是已注册的流程步骤。\n"
               f"  已注册: {known}")
         return 1
+    try:
+        require_flow_prereqs(book_dir, flow, extract_dir)
+        require_ordered(book_dir, flow, step, extract_dir)
+    except FlowGateError as error:
+        print(error)
+        return 2
     # 🔴 先复演已完成步的证据：产物被误删时绝不允许继续往前落账
     if _guard_existing_evidence(book_dir, extract_dir):
         return 1
@@ -242,6 +248,19 @@ def cmd_run(book_dir, flow, step, pdf=None, extract_dir=None):
 
     kind, spec = RUN_COMMANDS.get(f"{flow}.{step}", ("agent", "(无命令，按文档手动)"))
     if kind == "cmd":
+        if (flow, step) == ("extract", "extract_text"):
+            pdfs = glob.glob(os.path.join(book_dir, "*.pdf"))
+            if not pdf and len(pdfs) != 1:
+                print("请用 --pdf 明确指定本册 PDF。")
+                return 2
+            pdf = os.path.abspath(pdf or pdfs[0])
+            if not os.path.isfile(pdf):
+                print(f"找不到 PDF {pdf}")
+                return 2
+            if len(pdfs) > 1 and not extract_dir:
+                print("多册提取须用 --extract 指定分册目录。")
+                return 2
+            extract_dir = os.path.abspath(_extract_dir(book_dir, extract_dir))
         cmd = spec.format(pdf=pdf or _default_pdf(book_dir), book_dir=book_dir,
                           extract_dir=extract_dir or os.path.join(book_dir, "_extract"))
         # 🔴 契约里的命令以技能根为基准书写（``flows/...``、``tools/...``、
@@ -251,11 +270,37 @@ def cmd_run(book_dir, flow, step, pdf=None, extract_dir=None):
         run_cmd = cmd
         if run_cmd.startswith("python "):
             run_cmd = '"%s" %s' % (sys.executable, run_cmd[len("python "):])
-        print(f"▶ 执行 [{flow}.{step}]:\n  {run_cmd}\n")
-        rc = subprocess.call(run_cmd, shell=True, cwd=SKILL_ROOT)
+        if (flow, step) == ("extract", "extract_text") and os.name == "nt":
+            from lib.user_config import get
+            env_dir = get("conda.env_path")
+            py = os.path.join(env_dir, "python.exe")
+            if not os.path.isfile(py):
+                print(f"找不到提取环境 {py}")
+                return 2
+            env = os.environ.copy()
+            paths = [os.path.join(env_dir, "Lib", "site-packages", "torch", "lib"),
+                     env_dir, os.path.join(env_dir, "Library", "bin"), env["PATH"]]
+            env["PATH"] = os.pathsep.join(paths)
+            os.makedirs(extract_dir, exist_ok=True)
+            args = [py, "flows/extract/pipeline/script/extract_pipeline.py", pdf,
+                    "--extract-dir", extract_dir]
+            print(f"▶ 执行 [{flow}.{step}]:\n  {subprocess.list2cmdline(args)}\n")
+            with open(os.path.join(extract_dir, "pipeline_console.log"), "ab") as output:
+                job = subprocess.Popen(args, cwd=SKILL_ROOT, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.STDOUT,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+            print(f"已启动后台提取 PID {job.pid}")
+            rc = 0
+        else:
+            print(f"▶ 执行 [{flow}.{step}]:\n  {run_cmd}\n")
+            rc = subprocess.call(run_cmd, shell=True, cwd=SKILL_ROOT)
         if rc != 0:
             print(f"❌ 命令返回非零 {rc}；步骤未完成，未标记。先排查后重试 run。")
             return rc
+        if (flow, step) == ("extract", "extract_text"):
+            print(f'后台启动不代表完成。提取结束后运行 python tools/flow_runner.py mark '
+                  f'"{book_dir}" extract extract_text --extract "{extract_dir}"')
+            return 0
         # 4) 执行后证据复核
         ok, detail = check_evidence(flow, step, book_dir, extract_dir)
         if not ok:
@@ -268,10 +313,11 @@ def cmd_run(book_dir, flow, step, pdf=None, extract_dir=None):
         return 0
     else:
         print(f"▶ [{flow}.{step}] 需 agent 手动完成（{kind}）:")
-        print(f"  {spec}")
+        print("  " + spec.replace("{extract_dir}", _extract_dir(book_dir, extract_dir)))
         print("  完成后运行:")
-        print(f"    python tools/flow_runner.py verify {book_dir} {flow} {step}")
-        print(f"    python tools/flow_runner.py mark   {book_dir} {flow} {step}")
+        extra = f' --extract "{extract_dir}"' if extract_dir else ""
+        for action in ("verify", "mark"):
+            print(f'    python tools/flow_runner.py {action} "{book_dir}" {flow} {step}{extra}')
         return 0
 
 
@@ -324,6 +370,11 @@ def main():
         return 0
     cmd = args[0]
     rest = args[1:]
+    for flag in ("--extract", "--pdf"):
+        if flag in rest and (rest.index(flag) + 1 == len(rest)
+                             or rest[rest.index(flag) + 1].startswith("--")):
+            print(USAGE)
+            return 2
 
     if cmd in ("status", "audit"):
         if not rest:

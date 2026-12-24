@@ -40,6 +40,7 @@ for _p in (_ROOT, os.path.join(_ROOT, "lib")):
 import lib.boot as _boot
 _boot.setup()
 import mm_repair_manifest
+from lib import extraction_state
 from page_json import PageJson
 
 import sys, os, json, glob, re, argparse
@@ -204,7 +205,7 @@ def block_already_handled(blk):
 
 _COMPUTED_MANIFEST_KEYS = (
     "pdf", "extract_dir", "text_thresh", "formula_conf", "src_dpi", "dpi",
-    "total_flagged", "status", "pages",
+    "total_flagged", "status", "pages", "ocr_run", "audited_pages",
 )
 
 
@@ -388,6 +389,12 @@ def audit(pdf_path, extract_dir, text_thresh, formula_conf, src_dpi, dpi,
     os.makedirs(mm_dir, exist_ok=True)
     font = load_font(20)
 
+    # Old page files can still be visible during --force. Only audit confirmed batches.
+    state = extraction_state.read_state(extract_dir)
+    if state.get("pdf") and state["pdf"] != Path(pdf_path).name:
+        raise ValueError(f"PDF 与本轮 OCR 不匹配，应使用 {state['pdf']}")
+    pending = set(state.get("pending", []))
+    audited = set()
     page_files = sorted(glob.glob(os.path.join(extract_dir, "page_*.json")))
     if not page_files:
         print("MM_AUDIT: no page_*.json found, nothing to do")
@@ -413,7 +420,10 @@ def audit(pdf_path, extract_dir, text_thresh, formula_conf, src_dpi, dpi,
         if not m:
             continue
         pno = int(m.group(1))
+        if pno in pending:
+            continue
         data = PageJson.load(pf).data
+        audited.add(pno)
         page_prefix = f"page_{pno:03d}"
         avg_line_h = page_avg_line_h(data)
 
@@ -513,11 +523,17 @@ def audit(pdf_path, extract_dir, text_thresh, formula_conf, src_dpi, dpi,
         "src_dpi": src_dpi,
         "dpi": dpi,
         "total_flagged": total_flagged,
+        "ocr_run": state.get("ocr_run"),
+        "audited_pages": sorted(audited),
         "status": next_audit_status(
             total_flagged, (prev_data or {}).get("status"), pages_out),
         "pages": pages_out,
     }
     preserve_prev_manifest_fields(manifest, prev_data)
+    if extraction_state.read_state(extract_dir).get("ocr_run") != state.get("ocr_run"):
+        raise RuntimeError("审计期间启动了新的 OCR，拒绝写入过期清单，请重跑 audit")
+    if total_flagged:
+        extraction_state.invalidate(extract_dir, Path(pdf_path).resolve().parent, print, keep_ocr=True)
     mm_repair_manifest.MmRepairManifest(data=manifest).dump(manifest_path)
 
     if total_flagged:

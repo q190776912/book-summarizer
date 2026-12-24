@@ -115,7 +115,7 @@ def _section_num_from_filename(fn):
     Returns None if the name is not a section file (e.g. the merged
     第N章_*.md / ChapterN_*.md file).
     """
-    base = os.path.basename(fn)
+    base = re.sub(r"^Original-[a-z0-9-]+-", "", os.path.basename(fn))
     m = None
     if base.startswith('第') and '章' in base:
         m = re.match(r'^第\d+章_?(\d+(?:[.\-]\d+)*)', base)
@@ -209,6 +209,15 @@ def chapter_md_groups(book_dir, ch):
             pats.append(('补篇_*.md', '补篇_*.md'))
             pats.append(('Supplement.md', 'Supplement.md'))
             pats.append(('Supplement_*.md', 'Supplement_*.md'))
+    # Keep original-language chapters distinct from their English translation.
+    for merged_pat, sec_pat in list(pats):
+        if merged_pat.startswith(("Chapter", "Appendix", "Supplement")):
+            pats.append(("Original-*-" + merged_pat, "Original-*-" + sec_pat))
+    for merged_pat, sec_pat in list(pats):
+        if merged_pat.endswith("_*.md") and not merged_pat.startswith(("附录_", "补篇_", "Appendix_", "Supplement_")):
+            plain = merged_pat.replace("_*.md", ".md")
+            if (plain, plain) not in pats:
+                pats.append((plain, plain))
     for merged_pat, sec_pat in pats:
         merged = [f for f in glob.glob(os.path.join(book_dir, merged_pat))
                   if _section_num_from_filename(f) is None]
@@ -262,6 +271,9 @@ def _group_lang(grp):
     if not grp:
         return None
     b = os.path.basename(grp[0])
+    original = re.match(r"^Original-([a-z]{2,3}(?:-[a-z0-9]+)*)-(?:Chapter|Appendix|Supplement)", b)
+    if original:
+        return original[1]
     if b[:1] in ('第', '附', '补'):
         return 'cn'
     if b.startswith('Chapter') or b.startswith('Appendix') or b.startswith('Supplement'):
@@ -315,7 +327,7 @@ def _norm_lang(token):
         return 'cn'
     if t in ('en', 'english'):
         return 'en'
-    return None
+    return t if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)*", t) else None
 
 
 def _merge_section_files(section_files):
@@ -365,6 +377,9 @@ def _src_lang_group(grp, groups):
     三语书（原文 + 中 + 英）会有两个非中文组 → 不猜哪一个才是配对源，返回 None，
     于是「结构继承源本」豁免一条都不生效（fail-closed）。
     """
+    original = [g for g in groups if _group_lang(g) not in (None, "cn", "en")]
+    if len(original) == 1:
+        return original[0]
     others = [g for g in groups if g is not grp and _group_lang(g) != 'cn']
     return others[0] if len(others) == 1 else None
 

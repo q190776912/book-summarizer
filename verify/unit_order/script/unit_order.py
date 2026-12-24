@@ -55,7 +55,7 @@ from lib.unit_order import (check_delivered_order, check_unit_order,
 
 #: 源语言单元目录（``units``）与翻译单元目录（``units-translate``）；与
 #: ``merge_units --units-dir`` 的取值同一份拼写。
-UNITS_SUBS = ("units", "units-translate")
+UNITS_SUBS = ("units", "units-translate", "units-translate-en")
 
 
 def _units_dir(ext, ch, units_sub="units"):

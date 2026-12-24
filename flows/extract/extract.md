@@ -41,11 +41,11 @@
            末尾无 `Batch N–M FAILED` / `Pipeline finished` / `Traceback`。
            若进程已不在 或 日志出现失败 → **立即排查原因**（读 `extract_pipeline.log`
            与对应 `batch_*.log` 末段定位异常并修复），随后**直接重启流水线**
-           （脚本支持断点续跑，会从已落盘最大页+1 续跑，无需 --force）；
+           （脚本会补齐指定范围内的缺页，重试失败批次的未确认页，无需 --force）；
            修复前不要继续推进后续步骤。
-       1. current_max_page = max(现有 _extract/page_*.json 的页码)
-       2. 若 current_max_page 自上次 MM audit 以来增长（建议新增 ≥1 稳定批次，如 50 页；或后台提取已结束）：
-            对"新增稳定落盘区间"跑 MM Repair 完整链路（见子流程 [`extract/mm_repair`](mm_repair/mm_repair.md)）
+       1. 读取本册 _extraction_state.json。pending 内的旧页文件仍可能被改写，先跳过。
+       2. 每完成一批（包括补洞、重试和重提取）就对稳定页跑 MM Repair。
+          提取结束后再核对全册审计覆盖范围，补齐最后一批并执行 apply。
    ```
    - ⚠️ **流水线在首个批次失败时即整体停止**（日志 `Stopping due to batch failure`），**不会自动重试**；若不及时监控，会"静默死掉、0 页落盘"。因此每轮轮询**必须先做步骤 0 健康检查**，发现死掉立即排查+重启，绝不能在"以为还在跑"的状态下一步步空转。
    - **提取与 MM 修复门可并行**：MM Repair 只针对已落盘页码，绝不与提取进程写同一文件冲突。
@@ -65,7 +65,7 @@
 - 只给 `--end E` → 提取 `1..E`（开始页默认为 1，即"单纯传结束页"语义）。
 - 只给 `--start S` → 提取 `S..(自动总页)`。
 - `--start S --end E` → 提取精确的 `S..E` 段。
-- 断点续跑仍生效：实际起点 = `max(--start, 已提取最大页+1)`（`--force` 时强制从 1 重跑）。
+- 默认只补指定区间内缺失和未确认的页。`--force` 会覆盖指定区间内的所有页。旧清单和裁决中受影响的记录会先备份到 `_mm_repair/_before_ocr_*/`，未重提取页的裁决和全书视觉识别选择保留。
 
 **统一启动（Windows 唯一写法）**
 ```powershell
@@ -99,7 +99,7 @@ Write-Output ("PID: " + $proc.Id)   # 取 PID 便于跟踪
 ```
 - 🔴 **为什么必须这样写**：PS 5.1 的 `Start-Process -ArgumentList` 对**数组**元素会自行二次加引号 / 拆引号——`@($script, '"path with space.pdf"')` 时好时坏（实测多空格参数被劈开，argparse 报 `unrecognized arguments: to representation theory\...`，进程静默退出、日志不创建）；**传单个字符串则原样透传**，引号完全由自己控制 → 唯一可靠写法。
 - 只传 PDF 即全本；`--start` / `--end` 为不含空格的简单 token，可不加引号（加了也无害）。
-- `flow_runner run extract extract_text` 的命令模板是 `bash launch_pipeline.sh`，Windows 无 bash 时必然失败 → 启动一律用上方写法，全部页落盘后再 `flow_runner verify + mark extract extract_text` 落账。
+- Windows 下 flow_runner 会直接调用配置的 Python 后台提取。多册启动时同时指定 --pdf 和 --extract，逐册确认后台结束和页数后再 mark。
 
 **bash 环境（Linux / Git Bash，非 Windows）**
 ```bash
@@ -118,7 +118,7 @@ bash launch_pipeline.sh "<corpus_root>/<书名>/<书名>.pdf" --force         # 
 - `&` 调用符对引号处理正确（与 `Start-Process` 的数组行为不同）；会阻塞终端，仅供排障，不用于正式启动。
 
 **⚠️ Windows 启动失败模式（本机实测，别再踩）**
-- 🔴 **`bash` 不可用**：本机 `C:\Windows\system32\bash.exe` 是 WSL 启动器但**未装任何发行版**（`execvpe(/bin/bash) failed`），也无 Git Bash → `launch_pipeline.sh` 与 `flow_runner run extract extract_text` 必然失败，启动只用上方统一写法。
+- 直接运行 launch_pipeline.sh 需要可用的 Bash，Windows 可用 flow_runner。
 - 🔴 **别用 `cmd /c` 包整条命令串**：PS 5.1 `Start-Process -ArgumentList @('/c', $cmdline)` 对「以引号开头」的命令串会二次加引号 → cmd 解析失败：表现为 cmd 立即退出 `code=1`、**日志文件根本不会创建**（连空文件都没有）。形如 `echo hello > "log"`（引号在中间）没事；`"python.exe" "script" "pdf" > "log"`（引号开头）必挂。
 - 🔴 **别写 `.bat` / `.ps1` 启动器文件**：cmd 按 OEM 代码页（中文系统 = GBK/936）读 `.bat`，PS 5.1 无 BOM 时按 ANSI 读 `.ps1`；UTF-8 写入（write 工具默认）的中文路径全部乱码 → `系统找不到指定的路径` / `文件名、目录名或卷标语法不正确`，日志同样不会创建。即使改写 GBK，LF-only 行尾也可能触发解析错误。
 - 🔴 **禁止并发多开**：同一本书同时跑两个 `extract_pipeline.py` 会互写 `page_*.json`；启动前先确认无残留实例（`Get-CimInstance Win32_Process -Filter "Name='python.exe'"` 看 CommandLine）。

@@ -359,7 +359,7 @@ class GlobalDetectionTest(unittest.TestCase):
             self.assertNotIn('depth', real)
 
 
-@unittest.skipUnless(os.path.isdir(REAL_EXT_DIR),
+@unittest.skipUnless(REAL_EXT_DIR and os.path.isdir(REAL_EXT_DIR),
                      f"real corpus missing: {REAL_EXT_DIR}")
 class KreyszigRealExtTest(unittest.TestCase):
     def test_kreyszig_real_ext_detection(self):

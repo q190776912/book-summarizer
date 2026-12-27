@@ -336,6 +336,9 @@ def _inline_key(core):
     core = re.sub(r"\\varnothing(?![A-Za-z])", r"\\emptyset", core)
     core = re.sub(r"\\var(Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)(?![a-zA-Z])", r"\\\1", core)
     core = re.sub(r"\\(le|ge|ne)q(?![A-Za-z])", r"\\\1", core)
+    # 上标位置的 \bullet 与 \cdot 是同一个「点记号」（链复形/上同调体例），
+    # 源译各自选用不算内容不一致（2026-12-27 Etingof ch1 0010 实测）。
+    core = re.sub(r"\^\s*\{?\\(?:bullet|cdot)\}?", r"^\\cdot", core)
     return _SCRIPT_BRACE.sub(r"\1\2", core)
 
 

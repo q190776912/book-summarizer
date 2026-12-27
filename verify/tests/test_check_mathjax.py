@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), 'verify', 'format_verify', 'script'))
-from check_mathjax import scan_text  # noqa: E402
+from check_mathjax import scan_text, scan_control_chars  # noqa: E402
 
 
 def test_tag_inside_aligned_flagged():
@@ -88,3 +88,25 @@ $$
 """
     p = scan_text(text)
     assert len(p) == 1 and p[0][1] == 'aligned', p
+
+
+def test_literal_tab_inside_inline_math_flagged():
+    # 2026-12-27 实测：\tau 的反斜杠被误转义为 TAB，KaTeX 把 "$<TAB>au$" 当普通文本渲染
+    line = '此外，若 $x \\in \\partial U$ 则 $\tau \\equiv 0$，从而'
+    p = scan_control_chars(line)
+    assert len(p) == 1 and p[0][0] == 1, p
+
+
+def test_literal_tab_inside_display_math_flagged():
+    text = '$$\nL \\colon \\mathcal{A} \to \\mathcal{B}\n$$'
+    p = scan_control_chars(text)
+    assert len(p) == 1 and p[0][0] == 2, p
+
+
+def test_literal_tab_outside_math_ok():
+    # 正文缩进/表格制表符不判
+    assert scan_control_chars('列一\t列二，正文 $x \\to y$。') == []
+
+
+def test_proper_backslash_commands_ok():
+    assert scan_control_chars(r'若 $x \in \partial U$ 则 $\tau \equiv 0$，且 $\theta \wedge \tau = 0$。') == []

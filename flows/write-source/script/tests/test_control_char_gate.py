@@ -78,5 +78,16 @@ class TestControlCharGate(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+    def test_tab_inside_math_flagged_but_prose_tab_ok(self):
+        # 2026-12-27 实测：\tau / \to 的反斜杠被误转义为 U+0009，KaTeX 静默渲染
+        # 为 "au" / "o"；正文制表符仍按既有契约豁免。
+        _ok, hits = _problems("列一\t列二，正文 $x \\to y$。\n")
+        self.assertEqual(hits, [])
+        ok, hits = _problems("若 $x \\in \\partial U$ 则 $\tau \\equiv 0$。\n")
+        self.assertFalse(ok)
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("U+0009", hits[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

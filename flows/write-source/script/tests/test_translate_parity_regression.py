@@ -261,3 +261,10 @@ def test_recurrence_constant_mismatch_is_blocking():
     src = r"The recurrence is $u_{n+1}=u_n+3$."
     assert parity._math_content_problems(src, r"递推式为 $u_{n+1}=u_n+4$。", "r.md")
     assert not parity._math_content_problems(src, r"递推式为 $u_{n+1}=u_{n}+3$。", "r.md")
+
+
+def test_superscript_bullet_and_dot_are_equivalent():
+    # 上标位置的 \bullet 与 \cdot 同为「点记号」，2026-12-27 Etingof ch1 0010 实测
+    src = r"A cochain complex $C^{\bullet}$ with $Z^n(C^{\bullet}) = \ker(d^n)$."
+    tr = r"余链复形 $C^{\cdot}$，其中 $Z^n(C^{\cdot}) = \ker (d^n)$。"
+    assert parity._math_content_problems(src, tr, "u.md") == []

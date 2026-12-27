@@ -102,6 +102,19 @@ def check_katex(md_file):
         # fail-closed：检测脚本自身失败也不能静默放过
         has_errors = True
         lines.append('[mathjax] checker error: %r' % (_mj_exc,))
+    # 公式内字面控制字符（TAB 等）：KaTeX 会把 `\tau` 被误转义后的 `<TAB>au`
+    # 当普通文本渲染且不报错，纯行形态扫描补这一盲区（2026-12-27 全库实测 4 处）。
+    try:
+        from check_mathjax import (scan_control_chars as _ctrl_scan,
+                                   format_control_chars as _ctrl_fmt)
+        with open(md_file, encoding='utf-8-sig', errors='replace') as _cf:
+            _ctrl = _ctrl_scan(_cf.read())
+        if _ctrl:
+            has_errors = True
+            lines.extend(_ctrl_fmt(md_file, _ctrl))
+    except Exception as _ctrl_exc:
+        has_errors = True
+        lines.append('[math-ctrl] checker error: %r' % (_ctrl_exc,))
     return has_errors, lines
 
 

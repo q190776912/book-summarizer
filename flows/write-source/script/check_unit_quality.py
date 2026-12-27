@@ -1776,6 +1776,17 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
             "（\\a→U+0007、\\b→U+0008）后**丢了字母**，须回契约/书页原文重写该处 KaTeX"
             % " ".join("U+%04X" % c for c in ctrl))
 
+    # 18b) 公式内字面 TAB（2026-12-27 全库实测 4 处：`\tau`/`\to`/`\theta` 的
+    #     反斜杠被误当转义序列吞成 U+0009，KaTeX 静默把 `<TAB>au` 渲染为 "au"，
+    #     F 层与闸 18 全绿却仍损坏交付）。正文 TAB 仍按 18) 豁免，只判公式内部。
+    from check_mathjax import scan_control_chars as _math_ctrl_scan
+    # 只判 U+0009：其余 C0 控制字符已由 18) 独占，避免双报。
+    _math_ctrl = [row for row in _math_ctrl_scan(body_clean) if '\t' in row[1]]
+    if _math_ctrl:
+        all_problems.append(
+            "公式内含控制字符字面 TAB（U+0009）——`\\tau`/`\\to`/`\\theta` 等命令的反斜杠被误转义，"
+            "KaTeX 静默渲染为普通文本，须写回字面反斜杠命令")
+
     # 19) P 层「顶层散文照抄」闸（单元级）：Tier 2 内容不得整段搬自原书。
     #     此前该判据**只在步骤 7/8 的合并 md 上跑**，单元门控看不见 → 写手代理
     #     「标 DONE + 门控全绿」后仍被 verify 整章打回（Rosen 8e 首跑源版 verify：

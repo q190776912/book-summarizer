@@ -17,13 +17,13 @@ extract_dir 的子目录名，如 ``"上册"``；单册书为空字符串/缺省
 还原目录，无需再查 chapter_map。
 """
 
-import json
 import os
 import re
 
 __all__ = [
     "PAGE_FILE_RE",
     "volume_dirs",
+    "expected_volume_dirs",
     "chapter_map_has_chapter",
     "chapter_map_spans",
     "resolve_page_dir",
@@ -75,51 +75,36 @@ def volume_dirs(ext):
     return out
 
 
-def chapter_map_has_chapter(cm_path, ch):
-    """chapter_map.json 是否含指定章（兼容两种落盘格式）。
+def expected_volume_dirs(ext):
+    """册目录即使尚无页面也参与完整性检查。暂存、备份目录不计。"""
+    from lib.extraction_state import STATE
+    dirs = set(volume_dirs(ext))
+    if os.path.isdir(ext):
+        for name in os.listdir(ext):
+            if name.startswith(("_", ".")):
+                continue
+            folder = os.path.join(ext, name)
+            if any(os.path.isfile(os.path.join(folder, f)) for f in (STATE, "chapter_map.json")):
+                dirs.add(folder)
+    return sorted(dirs)
 
-    格式 A（扁平）：``{"1": {"start": …}, "2": …}``
-    格式 B（模型）：``{"chapters": [{"ch": 1, …}, …]}``
-    任一格式命中即 True；文件缺失 / 不可解析返回 False。
-    """
-    if not os.path.exists(cm_path):
-        return False
+
+def _chapter_records(cm_path):
+    from data.chapter_map.chapter_map import load_chapter_map_raw, iter_chapter_records
     try:
-        with open(cm_path, encoding="utf-8") as fh:
-            d = json.load(fh)
-    except Exception:
-        return False
-    if not isinstance(d, dict):
-        return False
-    key = str(ch)
-    if key in d:
-        return True
-    for e in (d.get("chapters") or []):
-        if isinstance(e, dict) and str(e.get("ch")) == key:
-            return True
-    return False
+        return iter_chapter_records(load_chapter_map_raw(cm_path))
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def chapter_map_has_chapter(cm_path, ch):
+    """与结构构建共用 num / ch / 扁平章表解析。"""
+    return any(str(row["num"]) == str(ch) for row in _chapter_records(cm_path))
 
 
 def chapter_map_spans(cm_path):
-    """读 chapter_map 得 ``[(ch, start, end), ...]``（按章序）；两格式通吃。"""
-    if not os.path.exists(cm_path):
-        return []
-    try:
-        with open(cm_path, encoding="utf-8") as fh:
-            d = json.load(fh)
-    except Exception:
-        return []
-    if not isinstance(d, dict):
-        return []
-    rows = []
-    if isinstance(d.get("chapters"), list):
-        for e in d["chapters"]:
-            if isinstance(e, dict) and e.get("ch") is not None:
-                rows.append((e.get("ch"), e.get("start"), e.get("end")))
-    else:
-        for k, v in d.items():
-            if isinstance(v, dict) and "start" in v:
-                rows.append((k, v.get("start"), v.get("end")))
+    """读出各章的章号、起始页和结束页。"""
+    rows = [(r["num"], r["start"], r["end"]) for r in _chapter_records(cm_path)]
 
     def _ord(r):
         try:
@@ -153,7 +138,7 @@ def resolve_page_dir(ext, ch=None):
     """
     if _has_page_files(ext):
         return ext
-    vols = volume_dirs(ext)
+    vols = expected_volume_dirs(ext)
     if not vols:
         return ext
     if len(vols) == 1:

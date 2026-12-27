@@ -12,7 +12,8 @@ python extract_pipeline.py <pdf> [--start N] [--end N] [--force] [--deskew auto|
 ```
 - `<pdf>`：书籍 PDF 路径，约定为 `<书名>/<书名>.pdf`；`_extract` 输出目录默认建在其同级。
 - `--start N` / `--end N`：提取范围。`--end` 省略时取 PDF 自动识别的总页数（全本）；`--end` 单独给出则开始页默认为 1；两者都给则为精确区间。脚本启动时用 PyMuPDF（`fitz.open(pdf).page_count`）识别总页。
-- `--force`：从头重跑，忽略已落盘页。
+- `--force` 会重提指定范围。新提取状态在 `_extraction_state.json` 保存 PDF 内容指纹。续跑与完成检查时会比对指纹，即使文件名和页数相同也能识别换版。内容变化后请换输出目录，或确认要替换旧页后用 `--force` 全量重提。文件名或页数变化时请换输出目录。
+- 旧提取状态缺少指纹时会提示无法核实版本。多册书即使某一册没有生成任何页，已有分册章表或提取状态的子目录仍参与整书检查。
 - `--deskew auto|off|force`：扫描页纠斜（默认 auto）。
 - `--extract-dir <dir>`：输出目录覆盖（默认 `<pdf_parent>/_extract`）。**上下册 / 多册书必须使用**：各册 PDF 留在书级目录（原名不动），输出按册隔离到 `<书目录>/_extract/<册>/`（见 extract.md 分支 D），防止两册共写同一 `_extract` 互相覆盖。
 - 必须在 `pdfextract` conda 环境运行（含 torch / fitz / paddle / PDF-Extract-Kit）。

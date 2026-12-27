@@ -437,3 +437,269 @@ def test_english_target_checks(ext, bad):
     assert not ok and not any("质量校验执行失败" in m for m in problems)
     en.rename(base / "omitted")
     assert "units-translate-en" in str(check_chapter_parity(str(ext), 1)[1])
+
+
+def _merge_cli(ext, *args):
+    import merge_units
+    with patch.object(sys, "argv", ["merge_units", str(ext), *args]):
+        return merge_units.main()
+
+
+@pytest.mark.parametrize("invalid", ["empty", "absent", "excluded", "bad_contract"])
+def test_invalid_input_preserves_delivery(ext, invalid):
+    marker, file = source(ext, "en")
+    manifest = file.with_name("manifest.json")
+    if invalid in {"empty", "absent"}:
+        put(manifest, {"language": "en", **({"units": []} if invalid == "empty" else {})})
+    else:
+        file.write_text(marker + "Every group is finite.", encoding="utf8")
+        if invalid == "excluded":
+            obj = json.loads(manifest.read_bytes())
+            obj["units"][0]["merge"] = False
+            put(manifest, obj)
+        else:
+            (ext / "book_structure/ch1.json").write_text("{", encoding="utf8")
+    out = ext.parent / "Chapter1_Groups.md"
+    out.write_bytes(b"keep")
+    assert _merge_cli(ext, "--all") != 0
+    assert out.read_bytes() == b"keep"
+
+
+def test_rebuild_keeps_delivery_policy(ext):
+    path = Path(split.split_chapter(str(ext), 1, "en"))
+    data = json.loads(path.read_bytes())
+    unit = data["units"][0]
+    unit["merge"] = False
+    data["final_md"] = "Chapter1_Custom.md"
+    put(path, data)
+    (path.parent / unit["file"]).write_text(
+        split.DONE_MARK.format(**unit) + "\n# Chapter 1 Groups\n", encoding="utf8")
+    split.split_chapter(str(ext), 1, "en", force=True, keep_done=True)
+    new = json.loads(path.read_bytes())
+    assert new["units"][0]["merge"] is False
+    assert new["final_md"] == data["final_md"]
+
+
+def test_translation_inherits_and_checks_exclusion(ext):
+    marker, file = source(ext, "en")
+    file.write_text(marker + "This paragraph is omitted.", encoding="utf8")
+    mp = file.with_name("manifest.json")
+    src = json.loads(mp.read_bytes())
+    src["units"][0]["merge"] = False
+    put(mp, src)
+    target = Path(init_chapter(str(ext), 1))
+    (target.parent / file.name).write_text(marker + "此段省略。", encoding="utf8")
+    obj = json.loads(target.read_bytes())
+    assert obj["units"][0]["merge"] is False
+    assert check_chapter_parity(str(ext), 1)[0]
+    del obj["units"][0]["merge"]
+    put(target, obj)
+    assert not check_chapter_parity(str(ext), 1)[0]
+
+
+@pytest.mark.parametrize("case", ["language", "same_target", "overwrite_source", "formula"])
+def test_translation_outputs_checked_before_writing(ext, case):
+    marker, file = source(ext, "fr")
+    math = "\n\n$$\nx=y\n$$\n"
+    file.write_text(marker + "Tous les groupes du chapitre sont finis." + math, encoding="utf8")
+    init_chapter(str(ext), 1)
+    base = ext / "book_structure"
+    cn, en = (base / s / "ch1" for s in ("units-translate", "units-translate-en"))
+    (cn / file.name).write_text(marker + "这些群都是有限群。" + math, encoding="utf8")
+    (en / file.name).write_text(marker + "These groups are finite." + math, encoding="utf8")
+    path = en / "manifest.json"
+    data = json.loads(path.read_bytes())
+    if case == "language":
+        del data["language"]
+    elif case == "formula":
+        (en / file.name).write_text(marker + "These groups are finite." + math.replace("x=y", "x=y^2"),
+                                    encoding="utf8")
+        assert _merge_cli(ext, "--all", "--units-dir", "units-translate-en") == 1
+        with pytest.raises(SystemExit):
+            _merge_cli(ext, "1", "--units-dir", "units-translate-en")
+    else:
+        data["final_md"] = ("第1章_Groups.md" if case == "same_target" else "Original-fr-Chapter1_Groups.md")
+    put(path, data)
+    out = ext.parent / "第1章_Groups.md"
+    out.write_bytes(b"keep")
+    assert _merge_cli(ext, "--all", "--units-dir", "units-translate") == 1
+    assert list(ext.parent.glob("*.md")) == [out]
+    assert out.read_bytes() == b"keep"
+
+
+def test_same_name_page_count_pdf_replacement(ext):
+    from lib import extraction_state as state
+    pdf = ext.parent / "sample.pdf"
+
+    def make_pdf(text):
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((24, 60), text)
+            pdf.write_bytes(doc.tobytes())
+
+    make_pdf("one")
+    put(ext / "page_001.json", {"page": 1, "text": [{"text": "one"}]})
+    state.record(ext, pdf, 1, "complete", set(), new_run=True)
+    assert not state.pending_pages(ext, pdf, 1)
+    assert pe.pages_all_landed(str(ext.parent), str(ext))[0]
+    make_pdf("two")
+    with pytest.raises(ValueError, match="PDF"):
+        state.pending_pages(ext, pdf, 1)
+    assert not pe.pages_all_landed(str(ext.parent), str(ext))[0]
+    pending = state.start(ext, pdf, 1, print, [(1, 1)])
+    assert pending == {1}
+    put(ext / "page_001.json", {"page": 1, "text": [{"text": "two"}]})
+    state.confirm_batch(ext, 1, 1, pending)
+    state.record(ext, pdf, 1, "complete", pending)
+    assert pe.pages_all_landed(str(ext.parent), str(ext))[0]
+
+
+def test_volume_map_and_no_pages_after_failed_run(ext):
+    from lib.page_dir import resolve_page_dir
+    for i in (1, 2):
+        folder = ext / f"vol{i}"
+        put(folder / "chapter_map.json", {"chapters": [dict(num=i, kind=1, start=1, end=1)]})
+        put(folder / "page_001.json", {"page": 1, "text": []})
+        put(folder / "_mm_repair/manifest.json", {"pages": {}, "total_flagged": 0})
+    for i in (1, 2):
+        assert Path(resolve_page_dir(str(ext), i)) == ext / f"vol{i}"
+    assert pe.mm_repair_complete(str(ext.parent), str(ext))[0]
+    (ext / "vol2/page_001.json").unlink()
+    put(ext / "vol2/_extraction_state.json", {"status": "failed", "pending": [1]})
+    assert not pe.pages_all_landed(str(ext.parent), str(ext))[0]
+    assert not pe.mm_repair_complete(str(ext.parent), str(ext))[0]
+    assert Path(resolve_page_dir(str(ext), 2)) == ext / "vol2"
+
+
+def _verify_cli(*args):
+    from verify.script import verify_chapter
+    with patch.object(sys, "argv", ["verify_chapter", *map(str, args)]), pytest.raises(SystemExit) as done:
+        verify_chapter.main()
+    return done.value.code
+
+
+@pytest.fixture
+def ready_md(ext):
+    put(ext / "verify_config.json", dict(ch=dict(
+        strict=True, chapter_first=True, section_scoped=False, language="en",
+        ordinal=[dict(type=2, name=["uncat"], scope=2)])))
+    marker, file = source(ext, "en")
+    body = "Every group here is finite."
+    file.write_text(marker + body, encoding="utf8")
+    put(ext / "page_001.json", dict(page=1, text=[dict(text=body)], formulas=[]))
+    md = ext.parent / "Chapter1_Groups.md"
+    md.write_text("# Chapter 1 Groups\n\n" + body + "\n", encoding="utf8")
+    return md
+
+
+def test_verify_does_not_pass_unrelated_delivery(ext, ready_md):
+    assert _verify_cli("--all", ext, ext.parent) == 0
+    ready_md.write_text("# Chapter 1 Groups\n\nAn entirely different text.\n", encoding="utf8")
+    assert _verify_cli("--all", ext, ext.parent) == 1
+
+
+def test_manual_runtime_input_is_used_by_batch_and_single(ext, ready_md):
+    manual = ext.parent / "manual.json"
+    manual.write_text("{", encoding="utf8")
+    for args in [("--all", ext, ext.parent), (1, 1, 1, ready_md, ext)]:
+        assert _verify_cli(*args, "--manual", manual) == 2
+    put(manual, [dict(key="定理1.3", label="定理", page=1, text="Missing theorem")])
+    assert _verify_cli("--all", ext, ext.parent, "--manual", manual) == 1
+    assert _verify_cli(1, 1, 1, ready_md, ext, "--manual", manual) == 1
+    assert _verify_cli("--all", ext, ext.parent) == 0
+
+
+def test_preflight_and_fix_argument_order(ext, ready_md):
+    from verify.script import verify_chapter as vc
+    args = [1, 1, 1, ready_md, ext]
+    body = "# Chapter 1 Groups\n\n**Theorem 1.1** First.\n\n**Theorem 1.2** Second.\n"
+    ready_md.write_text(body, encoding="utf8")
+    flags = ["--fix", "--fix-force"]
+    assert _verify_cli(*args, "--preflight", *flags) == 0
+    assert ready_md.read_text(encoding="utf8") == body
+    for argv in [flags + args, args + flags]:
+        ready_md.write_text(body, encoding="utf8")
+        with patch.object(vc, "fix_all_layers", wraps=vc.fix_all_layers) as fix:
+            _verify_cli(*argv)
+            assert fix.call_count == 1
+        assert "\n---\n" in ready_md.read_text(encoding="utf8")
+
+
+def test_many_chapter_fix_scopes_and_preflights_before_writes(ext, ready_md):
+    args = ("--all", ext, ext.parent, "--fix", "--fix-force")
+    zh = ext.parent / "第1章_群.md"
+    bad = "# 第1章 群\n\n**定理 1.1** 群。\n\n**定理 1.2** 有限群。\n\n$$\nx=y\n"
+    zh.write_text(bad, encoding="utf8")
+    assert _verify_cli(*args, "--only-lang", "en") == 0
+    assert zh.read_text(encoding="utf8") == bad
+    assert _verify_cli(*args) == 1
+    assert zh.read_text(encoding="utf8") == bad
+    put(ext / "chapter_map.json", dict(chapters=[dict(num=i, kind=1, start=i, end=i) for i in (1, 2)]))
+    (ext.parent / "第2章_群.md").write_text("# 第2章 群\n", encoding="utf8")
+    assert _verify_cli("--all", ext, ext.parent, "--only-lang", "en") == 1
+
+
+def test_split_languages_and_original_names(ext):
+    from flows.script.embed_figures import chap_mds
+    from tools import split_chapters as sc
+    from verify.script.verify_chapter import duplicate_merged_deliveries, chapter_md_groups, _group_lang
+    book = ext.parent
+    names = ["Original-fr-Chapter1_A.md", "Original-it-Chapter1_B.md", "Chapter1_Groups.md", "第1章_群.md"]
+    for name in names:
+        (book / name).write_text("sample", encoding="utf8")
+    assert {Path(p).name for p in chap_mds(str(book), 1)} == set(names)
+    assert {_group_lang(g) for g in chapter_md_groups(str(book), 1)} == {"cn", "en", "fr", "it"}
+    assert not duplicate_merged_deliveries(str(book))
+    (book / "Original-fr-Chapter1_Old.md").write_text("old", encoding="utf8")
+    assert duplicate_merged_deliveries(str(book))[0][:2] == ("fr", "Chapter1")
+    assert sc.merged_file_head(names[0]) == ("fr", "Chapter1")
+    assert sc.section_file_key("Original-fr-Chapter1_1-2_Foo.md") == ("fr", 1, "1-2")
+
+
+def test_dash_pairing_catches_missing_and_repeated_sections(ext):
+    for name in ["Chapter1_1-1_A.md", "Chapter1_1-2_B.md", "第1章_1-1_甲.md"]:
+        (ext.parent / name).touch()
+    def problems():
+        return pe._split_form_pairing_problems(str(ext.parent), 1, ["cn", "en"])
+    assert problems()
+    (ext.parent / "第1章_1-2_乙.md").touch()
+    assert not problems()
+    (ext.parent / "第1章_1-2_丙.md").touch()
+    assert problems()
+
+
+def test_failed_split_keeps_both_sources(ext):
+    from tools import split_chapters
+    en = ext.parent / "Chapter1_Groups.md"
+    zh = ext.parent / "第1章_群.md"
+    en.write_text("# Groups\n\n## §1 Intro\n\nOne.\n\n## §2 Two\n\nTwo.", encoding="utf8")
+    zh.write_text("无可识别节标题。" * 8, encoding="utf8")
+    with patch.object(sys, "argv", ["split_chapters", str(ext.parent), "--threshold", "10"]):
+        with pytest.raises(SystemExit) as result:
+            split_chapters.main()
+        assert result.value.code
+    assert set(ext.parent.glob("*.md")) == {en, zh}
+
+
+def test_archive_keeps_both_generations(ext):
+    from tools.split_chapters import reconcile_merged_files
+    old = ext.parent / "Chapter1_Old.md"
+    (ext.parent / "Chapter1_New.md").write_bytes(b"current")
+    for version in (b"older", b"old"):
+        old.write_bytes(version)
+        os.utime(old, (1000000000, 1000000000))
+        assert reconcile_merged_files(str(ext.parent)) == (1, 0)
+    assert {p.read_bytes() for p in (ext / "_superseded_split_md").rglob("*.md")} == {b"older", b"old"}
+
+
+def test_whole_translation_missing_in_unfiltered_verify(ext, ready_md):
+    put(ext / "book_structure/units-translate/ch1/manifest.json", {"language": "cn", "units": []})
+    assert _verify_cli("--all", ext, ext.parent) == 1
+    assert _verify_cli("--all", ext, ext.parent, "--only-lang", "en") == 0
+
+
+def test_nested_ocr_points_match_flat_input(ext):
+    from lib.section_boundary import PageCtx
+    nested = [[12, 201], [160, 201], [160, 230], [12, 230]]
+    for poly in (nested, [v for pair in nested for v in pair]):
+        put(ext / "page_001.json", {"page": 1, "text": [{"text": "Vector spaces", "poly": poly}]})
+        assert PageCtx(str(ext), 1, 1, 1).find_heading("Vector spaces") == (1, 201)

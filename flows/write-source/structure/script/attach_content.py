@@ -121,7 +121,9 @@ def _norm(s):
 # 内容块收集（page_*.json → 阅读序块流）
 # ---------------------------------------------------------------------------
 def _poly_box(poly):
-    """8 值 poly → (x0, y0, x1, y1)；退化时返回 None。"""
+    """四点或八个坐标值 → (x0, y0, x1, y1)，退化时返回 None。"""
+    from data.page_json.page_json import PageJson
+    poly = PageJson.flat_poly(poly)
     try:
         xs = [float(poly[i]) for i in (0, 2, 4, 6)]
         ys = [float(poly[i]) for i in (1, 3, 5, 7)]

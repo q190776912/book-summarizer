@@ -153,7 +153,9 @@ def load_ocr_text(json_path):
 
 
 def center_of_poly(poly):
-    # poly is a flat list of 8 floats: [x0,y0, x1,y1, x2,y2, x3,y3] (4 points)
+    poly = PageJson.flat_poly(poly)
+    if len(poly) < 2 or len(poly) % 2:
+        raise ValueError("无效 OCR 多边形")
     xs = poly[0::2]
     ys = poly[1::2]
     return (sum(xs) / len(xs), sum(ys) / len(ys))

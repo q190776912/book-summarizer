@@ -94,41 +94,7 @@ def _fix_disabled_hint(md_file):
           '不配对时即使 --fix-force 也拒绝运行。）')
 
 
-def _fix_requested(argv):
-    """True when the caller asked for the full-layer fix pipeline."""
-    return '--fix' in argv and '--fix-force' in argv
-
-def _section_num_from_filename(fn):
-    """Extract the section number (as str) from a split section filename.
-
-    Section files follow the rule-D naming: `第{N}章_{M}_{名称}.md` (zh) or
-    `Chapter{N}_{M}_{名称}.md` (en) — one underscore after the chapter marker,
-    another after the section id {M}. Legacy forms without the second
-    underscore (`第{N}章_{M}{名称}.md`, `第{N}章{M}{名称}.md`) still parse.
-    🔴 Section id {M} may use dot (`3.2`) OR dash (`5-2`) as its intra-chapter
-    separator — do Carmo's `Chapter5_5-2_...` uses dash (76 files, verified
-    across corpus). Old regex `[\\d.]+` truncated `5-2` to `5`, making every
-    section of that chapter share one sort key → `chapter_md_groups` fell back
-    to lexicographic order (5-10, 5-11, 5-1, …) → U-layer delivered-order gate
-    produced 132 false "late-page-before-early-page" reports. Both this regex
-    and the sort key in `chapter_md_groups` must split on `[.\\-]` together.
-    Returns None if the name is not a section file (e.g. the merged
-    第N章_*.md / ChapterN_*.md file).
-    """
-    base = re.sub(r"^Original-[a-z0-9-]+-", "", os.path.basename(fn))
-    m = None
-    if base.startswith('第') and '章' in base:
-        m = re.match(r'^第\d+章_?(\d+(?:[.\-]\d+)*)', base)
-    else:
-        m = re.match(r'^Chapter\d+_(\d+(?:[.\-]\d+)*)', base)
-    if not m:
-        return None
-    sec = m.group(1)
-    if not sec or sec.endswith('.'):
-        return None
-    return sec
-
-
+from lib.delivery_names import edition, merged_key, section_number as _section_num_from_filename, section_sort
 from data.book_structure.book_structure import chapter_label, chapter_ordinal
 
 
@@ -218,23 +184,22 @@ def chapter_md_groups(book_dir, ch):
             plain = merged_pat.replace("_*.md", ".md")
             if (plain, plain) not in pats:
                 pats.append((plain, plain))
+    # 通配符可能同时命中多个源语种。先按实际语种分组再选择合并稿或节文件。
+    grouped = {}
     for merged_pat, sec_pat in pats:
-        merged = [f for f in glob.glob(os.path.join(book_dir, merged_pat))
-                  if _section_num_from_filename(f) is None]
-        if merged:
-            groups.append(sorted(merged))
-            continue
-        sec = [(f, _section_num_from_filename(f))
-               for f in glob.glob(os.path.join(book_dir, sec_pat))]
-        sec = [(f, n) for f, n in sec if n is not None]
-        if not sec:
-            continue
-        sec.sort(key=lambda x: tuple(int(p) for p in re.split(r'[.\-]', x[1])))
-        groups.append([f for f, n in sec])
+        for pattern in dict.fromkeys((merged_pat, sec_pat)):
+            for file in sorted(glob.glob(os.path.join(book_dir, pattern))):
+                number = _section_num_from_filename(file)
+                if number is None and pattern != merged_pat:
+                    continue
+                grouped.setdefault(edition(file)[0], {})[file] = number
+    for rows in grouped.values():
+        merged = sorted(f for f, number in rows.items() if number is None)
+        groups.append(merged or sorted(rows, key=lambda f: section_sort(rows[f])))
     return groups
 
 
-_MERGED_VIEW_LANG = re.compile(r"^\._verify_merged_(?P<label>.+)_(?P<lang>cn|en)\.md$")
+_MERGED_VIEW_LANG = re.compile(r"^\._verify_merged_(?P<label>.+)_(?P<lang>[a-z]{2,3}(?:-[a-z0-9]+)*)\.md$")
 
 # 🔴 2026-11-12：临时章视图按「用途 + 语言」复用固定文件名，进程退出时统一清理。
 # 旧实现每组新建+删除一个文件，52 章的书在单条命令内累计 ~100 次删除，触发宿主
@@ -271,21 +236,11 @@ def _group_lang(grp):
     if not grp:
         return None
     b = os.path.basename(grp[0])
-    original = re.match(r"^Original-([a-z]{2,3}(?:-[a-z0-9]+)*)-(?:Chapter|Appendix|Supplement)", b)
-    if original:
-        return original[1]
-    if b[:1] in ('第', '附', '补'):
-        return 'cn'
-    if b.startswith('Chapter') or b.startswith('Appendix') or b.startswith('Supplement'):
-        return 'en'
+    lang, _ = edition(b)
+    if lang:
+        return lang
     m = _MERGED_VIEW_LANG.match(b)
     return m.group('lang') if m else None
-
-
-# 🔴 同一「章 + 语种」的多份合并交付物 = 重复交付（见 duplicate_merged_deliveries）
-_DUP_HEAD = re.compile(r'^(第\d+章|Chapter\d+|附录[0-9A-Za-z]*|Appendix[0-9A-Za-z]*'
-                       r'|补篇[0-9A-Za-z]*|Supplement[0-9A-Za-z]*)'
-                       r'(?:[_.]|$)')
 
 
 def duplicate_merged_deliveries(book_dir):
@@ -304,16 +259,9 @@ def duplicate_merged_deliveries(book_dir):
     """
     buckets = {}
     for fn in sorted(os.listdir(book_dir)):
-        if not fn.endswith('.md'):
-            continue
-        if _section_num_from_filename(fn) is not None:
-            continue                       # 节文件另有判据
-        m = _DUP_HEAD.match(fn)
-        if not m:
-            continue
-        head = m.group(1)
-        lang = 'cn' if head[:1] in ('第', '附', '补') else 'en'
-        buckets.setdefault((lang, head), []).append(fn)
+        key = merged_key(fn)
+        if key:
+            buckets.setdefault(key, []).append(fn)
     return [(lang, head, names) for (lang, head), names in sorted(buckets.items())
             if len(names) > 1]
 
@@ -575,6 +523,8 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
     only_lang（'cn'/'zh' → 中文；'en' → 英文；None → 全部）：只校验指定语言的 md 组，
     供 merge_source 步在翻译**之前**只校源版；merge_translation 末步不传（源+译全覆盖）。
     """
+    if only_lang and not _norm_lang(only_lang):
+        raise ConfigError(f"未知语种 {only_lang}")
     only_lang = _norm_lang(only_lang)
     loader = _make_loader(ext, book_dir, extra_ignore=extra_ignore,
                           manual_override=manual_override)
@@ -602,7 +552,17 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
         start, end = info.start, info.end
 
         groups = chapter_md_groups(book_dir, ch)
+        if not only_lang:
+            required = _declared_editions(ext, ch)
+            absent = required - {_group_lang(g) for g in groups}
+            if absent:
+                print(f"{chapter_label(ch)}: BLOCKED — 缺少已登记的交付语种 {sorted(absent)}")
+                skipped.extend([ch] * len(absent))
+                if not groups:
+                    continue
         if not groups:
+            if only_lang and not _language_expected(ext, ch, only_lang):
+                continue
             print(f"{chapter_label(ch)}: SKIP — no .md file found")
             skipped.append(ch)
             continue
@@ -613,7 +573,10 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
         if only_lang:
             groups = [g for g in all_groups if _group_lang(g) == only_lang]
             if not groups:
-                print(f"{chapter_label(ch)}: SKIP — no [{only_lang}] .md file found")
+                if not _language_expected(ext, ch, only_lang):
+                    continue
+                skipped.append(ch)
+                print(f"{chapter_label(ch)}: BLOCKED — no [{only_lang}] .md file found")
                 continue
 
         for grp in groups:
@@ -627,7 +590,8 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
                               f"合并{len(grp)}节")
             with _src_pair_view(book_dir, ch, grp, all_groups) as src_pair:
                 r = verify_one(ch, start, end, md, ext, book_dir,
-                               extra_ignore=extra_ignore, src_pair_md=src_pair)
+                               extra_ignore=extra_ignore, src_pair_md=src_pair,
+                               manual_override=manual_override)
             print(f"--- Chapter {ch}: {md_display} ---")
             status = print_result(r)
             r['status'] = status
@@ -690,7 +654,7 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
               f"{q_disp}  {os.path.basename(r['md'])}")
 
     pass_count = sum(1 for r in results if r['status'] == 'PASS')
-    print(f"\nPASS: {pass_count}/{len(results)}")
+    print(f"\nPASS: {pass_count}/{len(results) + len(skipped)}")
 
     # Q-LAYER formula audit report — only when some chapter enabled the `formula` map.
     if q_active and all_q_rows:
@@ -700,39 +664,42 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
     if matched_count == 0:
         print("[verify_all] BLOCKED: 一个 md 都没校验到（未拼接或命名不符）——视为未通过。")
         return False
-    if only_lang and matched_count == 0:
-        print(f"[only-lang={only_lang}] BLOCKED: 没有任何 [{only_lang}] 版 md 被校验到"
-              f"（未拼接或语言不符）——视为未通过。")
-        return False
     if skipped:
-        print("[verify_all] BLOCKED: %d 章未找到任何 md（%s）——该章未参与校验，不得计入 PASS"
+        print("[verify_all] BLOCKED: %d 组缺少所需 md（%s）——该章未参与校验，不得计入 PASS"
               % (len(skipped), ", ".join(chapter_label(c) for c in skipped[:8])))
         return False
     return all_pass
 
 
-def _flag_value(flag):
-    """Return the value following `flag` on the command line, or None."""
-    if flag in sys.argv:
-        i = sys.argv.index(flag)
-        if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith('-'):
-            return sys.argv[i + 1]
-    return None
+def _declared_editions(ext, ch):
+    """源稿阶段仅要求源版。启动翻译后核对本章所有目标语种。"""
+    from data.book_structure.book_structure import unit_dir_name
+    from lib.translation_targets import language, targets, units_for
+    base = Path(ext) / "book_structure"
+    name = unit_dir_name(ch)
+    path = base / "units" / name / "manifest.json"
+    if not path.exists():
+        return set()
+    try:
+        src = language(json.loads(path.read_text(encoding="utf-8-sig"))["language"])
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ConfigError(f"无法确认原书语种 {path}：{exc}") from exc
+    required = targets(src)
+    if any((base / units_for(t) / name / "manifest.json").exists() for t in required):
+        return {src, *required}
+    return {src}
 
 
-def _strip_flags(argv, flags_with_value):
-    """Drop each flag token and its following value from argv (positional parse)."""
-    out = []
-    skip = False
-    for a in argv:
-        if skip:
-            skip = False
-            continue
-        if a in flags_with_value:
-            skip = True
-            continue
-        out.append(a)
-    return out
+def _language_expected(ext, ch, lang):
+    """混合语种书按章区分免交和缺稿。无清单时不能据此豁免。"""
+    from data.book_structure.book_structure import unit_dir_name
+    from lib.translation_targets import language, targets
+    path = Path(ext) / "book_structure" / "units" / unit_dir_name(ch) / "manifest.json"
+    try:
+        src = language(json.loads(path.read_text(encoding="utf-8-sig"))["language"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+    return lang == src or lang in targets(src)
 
 
 def _fences_balanced(md_file):
@@ -745,13 +712,11 @@ def _fences_balanced(md_file):
     return preflight_md(md_file)['balanced']
 
 
-def fix_all_layers(md_file, book_dir=None, force=False, ch=None):
+def fix_all_layers(md_file, book_dir=None, force=False, ch=None, *, loader=None):
     """Deprecated shim → VerifyManager.fix. Kept for backward-compatible callers
     (main / --fix). Returns the same change dict as the old fix_all_layers.
 
-    🔒 前置守卫（2026-08 复盘落地）：`$$` 围栏不配对时**拒绝运行全部 fixer**
-    （fail fast 优于静默污染），并返回 {'preflight_blocked': 1}。CLI 需显式
-    `--fix-force` 越过；编程调用传 force=True。
+    CLI 必须先通过 _preflight_gate，force 仅表示调用方已经完成检查。
 
     `ch` 已知时按 `_src_lang_group` 同一口径解析译本的源语言配对 md，交给 H 层
     修复器做「结构继承源本」豁免——检测趟豁免、修复趟照包 = 判据分叉。
@@ -763,7 +728,7 @@ def fix_all_layers(md_file, book_dir=None, force=False, ch=None):
         return {'preflight_blocked': 1}
     ext = os.path.join(book_dir, '_extract') if book_dir else os.path.dirname(md_file)
     book_dir = book_dir or os.path.dirname(md_file)
-    loader = _make_loader(ext, book_dir)
+    loader = loader or _make_loader(ext, book_dir)
     mgr = VerifyManager(LAYER_REGISTRY, loader)
     return mgr.fix(md_file, src_pair_md=source_pair_for_md(book_dir, ch, md_file))
 
@@ -808,212 +773,89 @@ def main():
 
 
 def _main_impl():
-    # 🔴 `--manual` 是人工补漏覆盖文件在 verify 侧的运行时入口（两种模式共用）。
-    # 旧版只在单章分支取过一次值却从不消费，用户按 help 传参静默无效。
-    manual_path = _flag_value('--manual')
-    if manual_path and not os.path.exists(_norm_win(manual_path)):
-        print("[verify] --manual 指向的文件不存在：%s" % manual_path,
-              file=sys.stderr)
-        sys.exit(2)
-    ignore_path = _flag_value('--ignore')
-    ignore_keys = load_ignore(ignore_path)
-    ignore_fig_global = load_ignore_fig(_flag_value('--ignore-figure'))
-    extra_ignore = list(ignore_keys) + list(ignore_fig_global)
+    import argparse
+    from data.book_structure.book_structure import norm_chapter_key, prime_chapter_kinds
 
-    # Apply --fix flag (auto-correct format-layer fixers: H/G/I/J/K/L/M/N, etc.) before verification
-    if '--fix' in sys.argv:
-        if not _fix_requested(sys.argv):
-            if '--all' not in sys.argv:
-                args_fix = _strip_flags(sys.argv[1:], ('--manual', '--ignore', '--ignore-figure'))
-                args_fix = [a for a in args_fix if a != '--fix']
-                if len(args_fix) >= 4:
-                    _fix_disabled_hint(args_fix[3])
-        elif '--all' not in sys.argv:
-            # `--fix --fix-force` (NO-VALUE flags): strip them separately so
-            # _strip_flags does NOT consume the next positional (the chapter
-            # number) as a "value" and shift every argument.
-            args_fix = _strip_flags(sys.argv[1:], ('--manual', '--ignore', '--ignore-figure'))
-            args_fix = [a for a in args_fix if a not in ('--fix', '--fix-force')]
-            if len(args_fix) >= 4:
-                md_file = args_fix[3]
-                ext_fix = args_fix[4] if len(args_fix) > 4 else None
-                book_dir_fix = os.path.dirname(ext_fix) if ext_fix else None
-                if _preflight_gate(md_file):
-                    print(f"[FIX] Auto-correcting layers on {os.path.basename(md_file)}...")
-                    from data.book_structure.book_structure import norm_chapter_key
-                    res = fix_all_layers(md_file, book_dir=book_dir_fix, force=True,
-                                         ch=norm_chapter_key(args_fix[0]))
-                    parts = [f"{k}={v}" for k, v in res.items() if v > 0]
-                    if parts:
-                        print(f"[FIX] Applied: {', '.join(parts)}")
-                    else:
-                        print(f"[FIX] No changes needed")
-                else:
-                    print("[FIX] 未执行：PREFLIGHT 门未通过。")
+    parser = argparse.ArgumentParser(
+        usage="%(prog)s [--all EXTRACT BOOK | CH START END MD EXTRACT] [options]",
+        allow_abbrev=False)
+    parser.add_argument("--all", action="store_true", help="按章表校验整书")
+    parser.add_argument("--manual", help="本次校验使用的人工补漏 JSON")
+    parser.add_argument("--ignore")
+    parser.add_argument("--ignore-figure")
+    parser.add_argument("--only-lang", help="只校验和修复指定语种（整书模式）")
+    parser.add_argument("--preflight", action="store_true", help="只读检查公式围栏与标签")
+    parser.add_argument("--fix", action="store_true", help="配合 --fix-force 启用修复")
+    parser.add_argument("--fix-force", action="store_true", help="修复前仍须通过预检")
+    parser.add_argument("paths", nargs="*")
+    opts = parser.parse_intermixed_args()
+    if len(opts.paths) != (2 if opts.all else 5):
+        parser.error("请提供完整的章号、页码、文件和目录参数。")
+    lang = _norm_lang(opts.only_lang)
+    if opts.only_lang is not None and (not opts.all or not lang):
+        parser.error("--only-lang 仅用于 --all，须提供有效语言代码")
+    if opts.all:
+        ext, book_dir = map(_norm_win, opts.paths)
+        ch = None
+    else:
+        key, start, end, md, ext = opts.paths
+        ext, md = _norm_win(ext), _norm_win(md)
+        book_dir = os.path.dirname(os.path.abspath(ext))
+        ch = norm_chapter_key(key)
+        try:
+            start, end = int(start), int(end)
+        except ValueError:
+            parser.error("起止页必须为整数")
 
-    # 🔒 PREFLIGHT mode: print the read-only fence/tag checklist and exit.
-    # Covers both single-chapter (`--preflight ch start end md ext`) and
-    # `--all --preflight ext book_dir`.  Never modifies files.
-    if '--preflight' in sys.argv:
-        if '--all' in sys.argv:
-            pos_pf = [a for a in _strip_flags(sys.argv[1:], ('--manual', '--ignore', '--ignore-figure'))
-                      if a not in ('--all', '--preflight', '--fix', '--fix-force')]
-            if len(pos_pf) < 2:
-                print("Usage: verify_chapter.py --all --preflight <extract_dir> <book_dir>")
-                sys.exit(2)
-            ext_pf, book_pf = _norm_win(pos_pf[0]), _norm_win(pos_pf[1])
-            files = []
-            for fn in sorted(glob.glob(os.path.join(book_pf, '*.md'))):
-                files.append(fn)
-            ok = print_preflight(files, label='--all')
-        else:
-            pos_pf = [a for a in _strip_flags(sys.argv[1:], ('--manual', '--ignore', '--ignore-figure'))
-                      if a not in ('--preflight', '--fix', '--fix-force')]
-            if len(pos_pf) < 5:
-                print("Usage: verify_chapter.py --preflight <ch> <start> <end> <md_file> <extract_dir>")
-                sys.exit(2)
-            ok = print_preflight([_norm_win(pos_pf[3])], label=chapter_label(pos_pf[0]))
+    prime_chapter_kinds(ext)
+    # 预检模式只能读，优先于一切修复逻辑。
+    if opts.preflight:
+        files = ([f for f in sorted(glob.glob(os.path.join(book_dir, '*.md')))
+                  if not lang or _group_lang([f]) == lang] if opts.all else [md])
+        ok = files and print_preflight(files, label='--all' if opts.all else chapter_label(ch))
         sys.exit(0 if ok else 1)
 
-    # --all mode: verify all chapters
-    if '--all' in sys.argv:
-        # NOTE: '--fix' is a no-value flag (handled via `if '--fix' in sys.argv`
-        # below), so it must NOT be in this tuple — otherwise _strip_flags would
-        # consume the token after it (e.g. '--all') as a "value" and drop it.
-        pos_flags = ('--manual', '--ignore', '--ignore-figure', '--only-lang')
-        pos = _strip_flags(sys.argv[1:], pos_flags)
-        # Strip the no-value '--fix' flag from positional parsing (it is detected
-        # separately via `if '--fix' in sys.argv` below). Keeps '--all' and the
-        # two positional args intact regardless of --fix ordering.
-        pos = [a for a in pos if a != '--fix']
-        i = pos.index('--all')
-        if i + 2 >= len(pos):
-            print("Usage: python verify_chapter.py --all <extract_dir> <book_dir> [--ignore noise.json] [--ignore-figure fig_noise.json] [--only-lang cn|en]")
-            sys.exit(2)
-        ext = _norm_win(pos[i + 1])
-        book_dir = _norm_win(pos[i + 2])
-        # 🔴 交付形态硬闸：同一 (章, 语种) 有两份合并稿 = 同一章正文交付两次，
-        # 校验视图里内容/`\tag` 双份（Q 层未开的书此前会静默 PASS）。先拦后验。
-        dups = duplicate_merged_deliveries(book_dir)
+    manual = _norm_win(opts.manual) if opts.manual else None
+    if manual and not os.path.isfile(manual):
+        parser.error(f"--manual 指向的文件不存在：{manual}")
+    extra = list(load_ignore(opts.ignore)) + list(load_ignore_fig(opts.ignore_figure))
+    if opts.all:
+        dups = [d for d in duplicate_merged_deliveries(book_dir) if not lang or d[0] == lang]
         if dups:
-            print("[verify] BLOCKED: 同一章存在多份合并交付物（旧名残档未被回收）：")
-            for lang, head, names in dups:
-                print("    %s(%s): %s" % (head, lang, names))
-            print("  修复：python tools/split_chapters.py \"%s\" --reconcile"
-                  "  （把被取代者移入 _extract/_superseded_split_md/<日期>/，**移动不删除**）"
-                  % book_dir)
+            for language, head, names in dups:
+                print(f"[verify] BLOCKED: {head}({language}) 存在重复交付 {names}")
+            print(f'检查 python tools/split_chapters.py "{book_dir}" --reconcile --dry-run')
             sys.exit(1)
 
-        # 🔴 灌注 kind 注册表（Chapter/Appendix/Supplement 三分依赖显式 kind）
-        try:
-            from data.book_structure.book_structure import prime_chapter_kinds
-            prime_chapter_kinds(ext)
-        except Exception:
-            pass
-
-        # Apply --fix --fix-force to all chapters before verification
-        # (plain --fix is disabled by default; see _fix_disabled_hint)
-        if '--fix' in sys.argv and not _fix_requested(sys.argv):
-            print("[FIX] 全层 --fix 已默认禁用（--all 批处理同理）；"
-                  "如确需整书自动修复，改用 --fix --fix-force（仍受 PREFLIGHT 门约束）。")
-        if _fix_requested(sys.argv):
-            loader = _make_loader(ext, book_dir, extra_ignore=extra_ignore,
-                                  manual_override=manual_path)
-            chapters = loader.chapters
-            if chapters:
-
-                def _ch_sort_key2(c):
-                    v = c.ch
-                    try:
-                        return (0, int(str(v)), "")
-                    except (TypeError, ValueError):
-                        return (1, 0, str(v))
-
-                for info in sorted(chapters.values(), key=_ch_sort_key2):
-                    for grp in chapter_md_groups(book_dir, info.ch):
-                        for md_file in grp:
-                            res = fix_all_layers(md_file, book_dir=book_dir,
-                                                 force='--fix-force' in sys.argv,
-                                                 ch=info.ch)
-                            parts = [f"{k}={v}" for k, v in res.items() if v > 0]
-                            if parts:
-                                print(f"[FIX] {os.path.basename(md_file)}: {', '.join(parts)}")
-            else:
-                for grp in _all_md_files(book_dir):
-                    for md_file in grp:
-                        res = fix_all_layers(md_file, book_dir=book_dir,
-                                             force='--fix-force' in sys.argv)
-                        parts = [f"{k}={v}" for k, v in res.items() if v > 0]
-                        if parts:
-                            print(f"[FIX] {os.path.basename(md_file)}: {', '.join(parts)}")
-
-        only_lang = _flag_value('--only-lang')
-        ok = verify_all(ext, book_dir, extra_ignore=extra_ignore,
-                        only_lang=only_lang, manual_override=manual_path)
-        # 🔴 强制最后一步：有 ignore 的校验流程收尾必须跑 agent 审计。
-        suspect = _run_ignore_audit(ext)
-        if suspect:
-            ok = False
-        sys.exit(0 if ok else 1)
-
-    # Single-chapter mode — strip flags AND their values from positional args.
-    fix_requested = '--fix' in sys.argv
-    args = _strip_flags(sys.argv[1:], ('--manual', '--ignore', '--ignore-figure'))
-    args = [a for a in args if a != '--fix']
-    if len(args) < 5:
-        print("Usage: python verify_chapter.py <ch> <start> <end> <md_file> <extract_dir> "
-              "[--manual overrides.json] [--ignore noise.json] [--ignore-figure fig_noise.json]")
-        print("       python verify_chapter.py --all <extract_dir> <book_dir> [--ignore noise.json] [--ignore-figure fig_noise.json] [--only-lang cn|en] [--manual overrides.json]")
-        print("  <extract_dir> is REQUIRED — the book's _extract folder (e.g. D:\\study\\book\\<书名>\\_extract).")
-        print("  --manual: 人工补漏 JSON（书级覆盖，经 ConfigLoader.manual_for_chapter 并入 B 层真值；两种模式均生效，只作用于本次进程，不写回 verify_config.json）")
-        print("  --ignore: JSON list/dict of confirmed-noise keys (removed before A/B compare)")
-        print("  --ignore-figure: JSON list/dict of confirmed-noise figure labels, e.g. [\"6.7.9\"]")
-        print("  --fix: 已默认禁用（2026-08-28）。须与 --fix-force 同用才执行全层自动修复")
-        print("  --fix-force: 显式启用全层修复（仍受 PREFLIGHT 围栏门约束；不配对文件即使 force 也拒绝运行）")
-        print("  --preflight: read-only fence/tag checklist (fences/blocks/tags in-out), no fix")
-        print("  ordinal(数组) / language / strict / ignore / manual are")
-        print("  configured in <book>/_extract/verify_config.json (see verify/verify.md).")
-        print("  ordinal / section_types 必须在 <book>/_extract/verify_config.json")
-        print("  显式配置（缺失 ordinal 将直接报错 exit 2；缺失文件仅警告并沿用默认 ordinal=3）。")
-        sys.exit(2)
-
-    # `manual_path` 已在 _main_impl 开头取值并校验，此处不再重复解析。
-
-    # 章号归一：数字章 → int，附录字母章（"A"/"B"…）保留原串（裸 int() 会对
-    # 附录章 ValueError，单章校验无法定点跑附录）。
-    from data.book_structure.book_structure import norm_chapter_key
-    ch = norm_chapter_key(args[0]); start = int(args[1]); end = int(args[2])
-    md = args[3]
-    ext = _norm_win(args[4])
-    book_dir_single = os.path.dirname(ext) if ext else None
-
-    if fix_requested:
-        if not _fix_requested(sys.argv):
-            _fix_disabled_hint(md)
-        elif _preflight_gate(md):
-            res = fix_all_layers(md, book_dir=book_dir_single, force=True, ch=ch)
+    if opts.fix and not opts.fix_force:
+        _fix_disabled_hint(book_dir if opts.all else md)
+    if opts.fix and opts.fix_force:
+        loader = _make_loader(ext, book_dir, extra_ignore=extra, manual_override=manual)
+        selected = [(ch, md)] if not opts.all else [
+            (info.ch, file) for info in loader.chapters.values()
+            for group in chapter_md_groups(book_dir, info.ch)
+            if not lang or _group_lang(group) == lang
+            for file in group]
+        # 全部预检通过后再进入写入阶段，不能在半本修完后才发现围栏损坏。
+        for key, file in selected:
+            if not _preflight_gate(file):
+                sys.exit(1)
+            if manual:
+                loader.manual_for_chapter(key)
+        for key, file in selected:
+            res = fix_all_layers(file, book_dir=book_dir, force=True, ch=key, loader=loader)
             parts = [f"{k}={v}" for k, v in res.items() if v > 0]
             if parts:
-                print(f"[FIX] {chapter_label(ch)}: {', '.join(parts)}")
-        else:
-            print("[FIX] 未执行：PREFLIGHT 门未通过。")
-    r = verify_one(ch, start, end, md, ext, book_dir_single,
-                   extra_ignore=extra_ignore,
-                   src_pair_md=source_pair_for_md(book_dir_single, ch, md),
-                   manual_override=manual_path)
-    status = print_result(r)
-    # 🔴 强制最后一步：有 ignore 的校验流程收尾必须跑 agent 审计。
+                print(f"[FIX] {os.path.basename(file)}: {', '.join(parts)}")
+
+    if opts.all:
+        ok = verify_all(ext, book_dir, extra_ignore=extra, only_lang=lang, manual_override=manual)
+    else:
+        result = verify_one(ch, start, end, md, ext, book_dir, extra_ignore=extra,
+                            src_pair_md=source_pair_for_md(book_dir, ch, md), manual_override=manual)
+        ok = print_result(result) == 'PASS'
     suspect = _run_ignore_audit(ext, ch)
-    sys.exit(0 if (status == 'PASS' and suspect == 0) else 1)
-
-
-def _all_md_files(book_dir):
-    """Yield (group_of_md_files) for every chapter present, for --fix --all."""
-    import glob as _glob
-    out = []
-    for fn in sorted(_glob.glob(os.path.join(book_dir, '*.md'))):
-        out.append([fn])
-    return out
+    sys.exit(0 if ok and not suspect else 1)
 
 
 if __name__ == '__main__':

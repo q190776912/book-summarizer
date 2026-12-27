@@ -159,7 +159,9 @@ def main():
     if START_ARG > END:
         ap.error("无效页码范围")
 
-    pending = extraction_state.pending_pages(EXTRACT_DIR, PDF, PDF_TOTAL)
+    pending = extraction_state.pending_pages(
+        EXTRACT_DIR, PDF, PDF_TOTAL,
+        replace_all=args.force and START_ARG == 1 and END == PDF_TOTAL)
     if args.force:
         # Re-extract the whole requested span from the requested start,
         # overwriting any existing pages.

@@ -693,6 +693,10 @@ def print_result(r):
         _un = md_st.get('unlocated') or []
         _um = md_st.get('um_keys') or []
         _amb = md_st.get('amb_keys') or []
+        # 全部可测正文均在交付中消失。重复文本的定位歧义不等同于正文缺失。
+        if _un and not _amb and not md_st.get('located') and len(_un) == md_st.get('expected'):
+            problems += 1
+            print("U-LAYER [BLOCKED] 可测单元正文全部未在交付中找到，请核对当前版本。")
         print(f"\nU-LAYER DELIVERED ORDER COVERAGE: 已定位 {md_st.get('located')}/"
               f"{md_st.get('expected')}（{md_st.get('coverage')}%，单元侧 = "
               f"{md_st.get('units_dir')}）" + ("" if not _un else

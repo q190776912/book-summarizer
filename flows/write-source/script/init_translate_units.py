@@ -152,7 +152,7 @@ def _init_target(ext, ch_key, src_dir, src_manifest, tgt_lang, force, scaffold):
         # 透传契约真值（公式序标/图片/内容块）：翻译门控与源门控共用同一套对账。
         # 🔴 **仅在源 manifest 确有该键时透传**——缺键 ≠ 空列表：老源 manifest 无
         # images 键时透传成 [] 会让翻译门控要求「本单元禁嵌任何图」（假编造）。
-        for _k in ("tags", "images", "ntype"):
+        for _k in ("tags", "images", "ntype", "merge"):
             if _k in u:
                 rec[_k] = u[_k]
         if isinstance(u.get("content"), int):

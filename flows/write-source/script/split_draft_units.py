@@ -354,6 +354,9 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
         return os.path.join(out_dir, "manifest.json")
     # 先完整写完新目录，再切换。旧单元在同盘留底，写入失败不影响已改稿。
     old = _load_done_index(out_dir)
+    previous = Path(out_dir) / "manifest.json"
+    final_md = (json.loads(previous.read_text(encoding="utf-8-sig")).get("final_md", "")
+                if keep_done and previous.is_file() else "")
     if old and not keep_done:
         raise RuntimeError("已有 DONE 单元，请使用 --force --keep-done")
     parent = Path(out_dir).parent
@@ -361,7 +364,7 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
     with tempfile.TemporaryDirectory(prefix=".draft-", dir=parent) as tmp:
         staged = Path(tmp) / "units"
         staged.mkdir()
-        _write_units(staged, units, ch_key, language, old, keep_done)
+        _write_units(staged, units, ch_key, language, old, keep_done, final_md)
         backup = None
         if os.path.isdir(out_dir):
             backups = Path(ext) / "_draft_backups"
@@ -378,11 +381,11 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
     return os.path.join(out_dir, "manifest.json")
 
 
-def _write_units(out_dir, units, ch_key, language, _done_idx, keep_done):
+def _write_units(out_dir, units, ch_key, language, _done_idx, keep_done, final_md=""):
     manifest = {
         "chapter_key": str(ch_key),
         "language": language,
-        "final_md": "",                       # 由 merge_units 生成/填充
+        "final_md": final_md,
         "units": [],
     }
     kept = 0
@@ -407,7 +410,8 @@ def _write_units(out_dir, units, ch_key, language, _done_idx, keep_done):
                 "ntype": u.get("ntype") or "", "key": u["key"],
                 "name": u["name"], "tags": u.get("ntags") or [],
                 "images": u.get("nimages") or [],
-                "content": u.get("ncontent") or 0, "hash": h})
+                "content": u.get("ncontent") or 0, "hash": h,
+                **({"merge": old_u["merge"]} if "merge" in old_u else {})})
             continue
         text = DRAFT_MARK.format(id="%04d" % i, type=u["type"], key=u["key"],
                                  name=u["name"]) + "\n" + "\n".join(body).rstrip() + "\n"

@@ -1310,8 +1310,24 @@ class ConfigLoader:
         # `--manual <overrides.json>`（verify_chapter CLI）覆盖书级人工补漏文件。
         # 只作用于本次进程，不写回 verify_config.json；路径按 Windows 归一，
         # 保证 manual_for_chapter() 的 os.path.exists 看得见 git-bash 风格路径。
+        self.runtime_manual = None
         if manual_override and self.book is not None:
             self.book.manual = _norm_win(manual_override)
+            try:
+                with open(self.book.manual, encoding="utf-8-sig") as f:
+                    rows = json.load(f)
+                if not isinstance(rows, list):
+                    raise ValueError("需要条目数组")
+                for row in rows:
+                    if not isinstance(row, dict) or not row.get("key"):
+                        raise ValueError("每条补漏记录须有 key")
+                    if "page" in row:
+                        row["page"] = int(row["page"])
+                    elif not any(field in row for field in ("ch", "chapter", "num")):
+                        raise ValueError("书级补漏记录须有 page 或章号")
+                self.runtime_manual = rows
+            except (OSError, TypeError, ValueError) as exc:
+                raise ConfigError(f"manual overrides 读取/解析失败: {self.book.manual} ({exc})") from exc
         self.chapters = self._load_chapter_map()
         # 🔴 灌注进程级 kind 注册表（chapter_map 的显式 kind）。`chapter_label` /
         # `_resolve_kind` 的命名判据依赖此注册表——不灌注则任何字母章位（含
@@ -1718,13 +1734,31 @@ class ConfigLoader:
         out |= self.extra_ignore
         return out
 
+    def manual_for_span(self, ch, start=None, end=None):
+        """只返回本次命令中属于本章的补漏，显式章号优先于重叠页码。"""
+        info = self.chapters.get(ch)
+        if info is not None and start is None:
+            start, end = info.start, info.end
+        selected = []
+        for row in self.runtime_manual or ():
+            chapter = row.get("ch", row.get("chapter", row.get("num")))
+            if chapter is not None:
+                if str(chapter) != str(ch):
+                    continue
+            elif start is not None and end is not None and not int(start) <= row["page"] <= int(end):
+                continue
+            selected.append(row)
+        return selected
+
     def manual_for_chapter(self, ch: int) -> List[Dict[str, Any]]:
         """Resolved manual overrides for a chapter: book-level manual file +
         per-chapter manual_overrides_ch{N}.json /
         manual_overrides_appendix{X}.json / manual_overrides_supplement{S}.json
         （文件名段 = ``chapter_label``，三者命名互斥）。"""
         out: List[Dict[str, Any]] = []
-        if self.book.manual and os.path.exists(self.book.manual):
+        if self.runtime_manual is not None:
+            out.extend(self.manual_for_span(ch))
+        elif self.book.manual and os.path.exists(self.book.manual):
             try:
                 with open(self.book.manual, 'r', encoding='utf-8-sig') as f:
                     data = json.load(f)

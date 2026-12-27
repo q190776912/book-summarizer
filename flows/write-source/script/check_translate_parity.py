@@ -30,19 +30,11 @@
    一变即逃逸。本项不看哈希只看语言（复用 `check_unit_quality.english_residues`）：
    译文单元含英文条目/证明粗体标签（`**Theorem 21.10**` / `**Proof**`）或
    无 CJK 且 ≥8 连续英文词的散文行 → FAIL。
-9. **显示公式内容丢失（2026-09-28 Etingof rep-theory ch1/0014 教训）**：翻译代理会
-   「凭记忆」改写公式——第 2/3/5 项都是**集合**对账（tag / 图 / 条目编号），公式**内容**
-   根本不在账上，于是把 `$f(xy) = f(x)f(y)$，并且 $f(1) = 1$` 整条截成 `$f(xy) = $`
-   也能全绿通过。本项把两侧 `$$...$$` 块逐条归一（剥行首 `>` 包裹 + 去全部空白 +
-   删 `\\text{}` 体 + 剥尾部标点：版式与**公式内散文**差异豁免、token 内容差异不豁免）
-   后做**多重集**比对；精确配不上的再允许「整块搬进行内」兜底（源式完整内核作为子串
-   出现在摊平译文里）。两者都失败 = 漏写/被改写 → FAIL。
-   （逐字严格版在已收官的 real-analysis 假报 19 单元、Robinson 1、do Carmo 曲线曲面 2，
-   全属上述豁免类；豁免后四书 2582 单元 0 假报，而截断样本仍被抓。）
-10. **行内公式被截断**：译文行内式以**悬空关系/二元运算符**收尾（如
-    `$f(xy) = $`、`$\\phi \\to$`）即数学内容被砍在半截 → FAIL。两处豁免（本书实测的假报源）：
-    `\\cdots` / `\\ldots` 等省略号收尾是**完整**式，不列进悬空表；**源文自己就这么写**的
-    悬空式（函子 `$V \\otimes$`、「包含关系 `$\\subseteq$`」）属照抄，按源行内式集合配对豁免。
+9. **显示公式内容**：按完整公式逐个核销，允许整式移入行内。仅归一外层引用、空白、
+   间距、公式内翻译文字与句末标点，保留阶乘、比较符与重复次数。
+10. **行内公式内容**：检查译文新增的悬空运算符、对应公式中的上下标、关系、范数边界
+    和丢失的条件。整式可以调序，译文可补明代词。拆分、合并等不能确定的差异用
+    --review-inline 另列复核，不计作已确认错误。
 11. **首行标记 ↔ 本侧 manifest 脱账**（2026-09-28 Etingof 步骤6 教训）：单元首行
     `<!-- book-summarizer DONE unit: id=… type=… key=… name=… -->` 四个字段必须与**该单元在
     自己那侧 `manifest.json` 里的记录**逐字相同。第 1 项只比两侧 manifest 的字段，代理改
@@ -56,12 +48,13 @@
 
 用法
 ----
-    python flows/write-source/script/check_translate_parity.py <extract_dir> [ch ...]
+    python flows/write-source/script/check_translate_parity.py <extract_dir> [ch ...] [--review-inline]
     # 不传 <ch> 即全部章（中文书源整体跳过，无翻译目录）
 输出
 ----
     通过 exit 0；不通过 exit 1 并打印逐章问题清单。
 """
+from collections import Counter, defaultdict
 import difflib
 import hashlib
 import json
@@ -92,13 +85,30 @@ import gate_units as _gate
 import check_unit_quality as _quality
 from lib.unit_markers import marker_manifest_mismatch
 from lib.translation_targets import targets, units_for
+from key_parse import COMBINED_LABEL_KINDS
 
 SRC_SUB = "units"
 TGT_SUB = "units-translate"
 
 _TAG_RE = re.compile(r"\\tag\{([^}]*)\}")
 _IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"')
-_SEC_RE = re.compile(r"§\s*((?:\d+|[A-Z])(?:\.(?:\d+|[A-Z]))*)")
+_SEC_RE = re.compile(
+    r"^[ \t>]*(?:#{1,6}[ \t]*)?§[ \t]*(?:(?:Appendix\b|附录)[ \t]*)?"
+    r"((?:\d+|[A-Z])(?:\.(?:\d+|[A-Z]))*)(?![a-zA-Z0-9])", re.M)
+
+
+def _section_numbers(body, key):
+    """只读标题。U 序号与空键下，孤立字母可能是冠词或标题中的变量。"""
+    unnumbered = not key or re.fullmatch(r"U\d+", str(key))
+    numbers = set()
+    for m in _SEC_RE.finditer(body):
+        if unnumbered and re.search(r"§[ \t]+[A-Z]$", m[0]) and re.match(
+                r"[ \t]+\w|[⁰¹²³⁴⁵⁶⁷⁸⁹]", body[m.end():]):
+            continue
+        numbers.add(m[1])
+    return sorted(numbers)
+
+
 # 条目编号：**定理9.2** / **Theorem 9.2** / **定义 9.2（名称）**
 # 🔴 必须「先取粗体标签内部、再在内部找编号」——早期写法直接从 `**` 起惰性扫 40 字符，
 # 会从闭合粗体的后半段一路扫到正文里的参考文献编号（源文 `**Remark 9.3**: … Sect.
@@ -109,11 +119,24 @@ _SEC_RE = re.compile(r"§\s*((?:\d+|[A-Z])(?:\.(?:\d+|[A-Z]))*)")
 # 即断，整个标签提不出 → 译侧 `[]` 对源侧 `['10.11']`。`**` 仍然不可跨越（内容段不得
 # 含连续两个星号），故只把「旧正则漏识的合法标签」补回来，不会把两个真标签并成一个。
 _BOLD_RE = re.compile(r"\*\*((?:[^*\n]|\*(?!\*))+)\*\*")
-_NUM_IN_LABEL_RE = re.compile(r"(?<![A-Za-z0-9])((?:\d{1,2}[A-Z]|[A-Z]|\d+)(?:\.\d+)+)")
-from key_parse import COMBINED_LABEL_KINDS
+_NUM_IN_LABEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:\d{1,2}[A-Z]|[A-Z]|\d+)(?:\.\d+)+(?:\.[A-Z](?![A-Za-z])|-\d+)?)")
+# 只扩展双语比对的词表，不改变源书抽取时的条目分类。
+_PARITY_LABELS = [*COMBINED_LABEL_KINDS, "Note", "Consequence", "Exercises", "习题",
+                  "Ex.", "Problem Set", "Exercise Set", "Remarks"]
+_LABEL_WORD = "(?:" + "|".join(map(re.escape, _PARITY_LABELS)) + ")"
 _SINGLE_IN_LABEL = re.compile(
-    r"^\s*(?:" + "|".join(map(re.escape, COMBINED_LABEL_KINDS)) +
-    r")\s*(\d+[a-z]?)(?![A-Za-z\d.])", re.I)
+    r"^\s*" + _LABEL_WORD + r"\s*(\d+[a-z]?(?:[-–]\d+[a-z]?)?)(?![A-Za-z\d]|\.\d)", re.I)
+_SET_SECTION = re.compile(r"^习题[（(]第\s*(\d+-\d+)\s*节[）)]")
+_NUMBER_FIRST = re.compile(r"^\s*(\d+[a-z]?)[.。]\s*" + _LABEL_WORD + r"(?![a-z])", re.I)
+_EXERCISE_HEAD = re.compile(r"^[\s>]*(?:\*\*)?(\d+[a-z]?)[.。](?!\d)")
+_PROOF_TITLE = re.compile(
+    r"\bproof\s+of\b|^\s*(?:proof\b|证明)(?!\s*\d+\.\d)"
+    r"|(?:定理|推论|引理|命题)\s*[\d.A-Za-z]+\s*(?:的)?证明", re.I)
+_PROOF_NUMBER = re.compile(
+    r"(?:theorem|th\.|lemma|proposition|prop\.|corollary|定理|引理|命题|推论)\s*"
+    r"((?:[A-Z]\.)?\d+(?:\.\d+)*)", re.I)
+
 
 # ── 公式内容对账（判据 9/10）────────────────────────────────────────────
 _INLINE_RE = re.compile(r"\$[^$\n]*\$")
@@ -156,7 +179,15 @@ def _text_group_end(s, start):
     return None
 
 
-def _strip_text_bodies(s):
+# 文本框也常用作运算符或数值容器。普通说明允许翻译，保留可识别的数学内容。
+_TEXT_MATH = re.compile(
+    r"(?:rank|det|dim|ker|coker|tr|Tr|sin|cos|tan|log|ln|exp|max|min|sup|inf|lim|gcd|lcm"
+    r"|[+-]?\d+(?:[.,]\d+)*(?:\s*(?:[!%]|[a-zA-Z]+))?"
+    r"|kg|mg|cm|mm|km|ms|Hz|kHz|MHz|m|g|s|h|K|N|V|A|W|J|Pa|mol|m/s|km/h)")
+_EMBEDDED_MATH = re.compile(r"\$[^$]+\$|\\[a-zA-Z]+(?:\s*\{[^{}]*\})+")
+
+
+def _strip_text_bodies(s, *, keep_math=False):
     """删掉全部 `\\text{}` 散文体（含内层花括号）；参数不配平则原样保留。"""
     out, i = [], 0
     while True:
@@ -170,61 +201,52 @@ def _strip_text_bodies(s):
             out.append(s[m.start():m.end()])
             i = m.end()
         else:
+            if keep_math:
+                value = s[m.end():end - 1].strip()
+                # 散文中的数字可随译语换序（如 1 mod 4 → 模4余1）。
+                # 独立数值、算子及嵌套数学表达式才参与逐式核对。
+                if _TEXT_MATH.fullmatch(value):
+                    out.append(value)
+                else:
+                    out.extend(_EMBEDDED_MATH.findall(value))
             i = end
     return "".join(out)
 
 
 # 尾部标点：中文用 `。`、英文用 `.`，且 CN 版常在 `$$…$$` 内保留/删去句点 → 归一掉。
-_TAIL_PUNCT_RE = re.compile(r"[.,;:!?。，；：！？]+$")
-# 间距命令：`\quad` / `\qquad` / `\,` / `\;` / `\:` / `\\ ` / `~` **不携带数学内容**，
-# 译文在 `\text{}` 散文两侧多打一个 `\quad` 当分隔（数论 ch34/0003 实测：源
-# `x + yi \text{ is normalized if } x > 0`、译 `x + yi \text{是规范化的}\quad\text{若}\quad x>0`
-# ——删散文后差的只是两个 `\quad`）→ 归一掉。此删除**单调安全**：两侧同删，原先相等的
-# 不会变不等，只会让红转绿，不会凭空造红。
-_SPACING_RE = re.compile(r"\\(?:q?quad|,|;|:>|!| )|~(?![a-zA-Z])")
-
-# 🔴 带编号的显示式尾部是 `\tag{9.1}`，块尾锚定的 `_TAIL_PUNCT_RE` **永远剥不到**式子
-# 自己的句末标点（`… = 0 . \tag{9.1}`），于是上面那条「句末标点习惯差异放行」的设计对
-# 编号式失效——随机过程 ch5/0031、ch6/0051、ch9 四处实测全是这一形（`.` vs `,`）。
-# 故同一豁免须显式覆盖「紧贴 `\tag{` 之前的标点」。
-_PUNCT_BEFORE_TAG_RE = re.compile(r"[.,;:!?。，；：！？]+(?=\\tag\{)")
+_TAIL_PUNCT_RE = re.compile(r"[.,;:?。，；：！？]+$")
+_PUNCT_BEFORE_TAG_RE = re.compile(r"[.,;:?。，；：！？]+(?=\\tag\{)")
+# ASCII ! 是阶乘，只有 \! 是间距。\: 后的 > 也是公式的一部分。
+_SPACING_RE = re.compile(r"\\(?:q?quad(?![a-zA-Z])|[,;:! ])|~(?![a-zA-Z])")
+_QUOTE_RE = re.compile(r"(?:[ \t]*>)+")
 
 
-def _norm_inline_spans(body):
-    """行内式清单（`$$…$$` 先剔除，避免把显示式内核当行内式），逐条去空白归一。"""
-    return [re.sub(r"\s+", "", m.group(0))
-            for m in _INLINE_RE.finditer(_DISPLAY_RE.sub(" ", body))]
+def _math_core(expr):
+    r"""行内式和显示式共用。保留控制词边界，防止把 \in t 拼成 \int。"""
+    s = _SPACING_RE.sub(" ", _strip_text_bodies(expr, keep_math=True))
+    s = re.sub(r"\\[a-zA-Z]+\s+(?=[a-zA-Z])|\s+",
+               lambda m: m[0].rstrip() + " " if m[0].startswith("\\") else "", s)
+    return _PUNCT_BEFORE_TAG_RE.sub("", _TAIL_PUNCT_RE.sub("", s))
+
 
 
 def _norm_display_blocks(body):
-    """显示式清单，逐条归一：剥行首 `>` 包裹与全部空白 + 删 `\\text{}` 体 + 删间距命令
-    + 剥尾部标点。
-
-    中英两版的 `$$` 块允许四类**排版/表述**差异（必包 `>` 的标签表是双语对称的，CN
-    版可能比 EN 多一层 `>`；换行位置同理）：块内措辞的版式差异、`\\text{}` 里的散文被
-    正确译成中文、句末标点习惯差异、散文两侧的间距命令多寡。除此之外剩下的 token 差异
-    一律视为丢失/改写。
-    """
-    out = []
-    for blk in _DISPLAY_RE.findall(body):
-        lines = [re.sub(r"^\s*>?\s*", "", ln) for ln in blk.split("\n")]
-        s = _SPACING_RE.sub("", _strip_text_bodies(
-            re.sub(r"\s+", "", "".join(lines))))
-        core = _TAIL_PUNCT_RE.sub("", s[:-2] if s.endswith("$$") else s)
-        core = _PUNCT_BEFORE_TAG_RE.sub("", core)
-        out.append(core + "$$" if s.endswith("$$") else core)
-    return out
+    return [block for block, _ in _norm_display_pairs(body)]
 
 
 def _norm_display_pairs(body):
-    """与 `_norm_display_blocks` **同序同数**，但每条附带逐字原文块。
-
-    只给 FAIL 消息取证用：归一串把空白全删，`\\max_{1 \\le i \\le k_n}` 会被印成
-    `\\max_{1\\lei\\lek_n}`——看着像 OCR 粘连没修（随机过程 ch5/0031 实测：因此误判分诊
-    方向一轮）。消息必须给**磁盘上的真形**，否则闸门自己造假证据。
-    """
-    return list(zip(_norm_display_blocks(body),
-                    [m.group(0) for m in _DISPLAY_RE.finditer(body)]))
+    """根据开头 $$ 所在行确定外层引用深度，额外的 > 是比较符。保留原块供诊断。"""
+    out = []
+    for m in _DISPLAY_RE.finditer(body):
+        prefix = body[body.rfind("\n", 0, m.start()) + 1:m.start()]
+        quote = _QUOTE_RE.match(prefix)
+        expr = m[0][2:-2]
+        if quote:
+            # 首行的前缀已在匹配范围外，后续各行最多剥掉同样多层。
+            for _ in range(quote[0].count(">")):
+                expr = re.sub(r"\n[ \t]*>", "\n", expr)
+        out.append(("$$" + _math_core(expr) + "$$", m[0]))
+    return out
 
 
 def _lost_block_text(norm_blk, raw_src, tr_pairs):
@@ -241,11 +263,7 @@ def _lost_block_text(norm_blk, raw_src, tr_pairs):
 
 
 def _flatten_math(body):
-    """整篇正文摊平成「纯公式内容」串：去行首 `>`、去所有 `$` 定界符、去空白、删 `\\text{}
-    体。用于显示式的**搬迁兜底**——EN 版独立成块、CN 版并进展望句子里写成行内式，内容一
-    字未丢时仍应放行（real-analysis 实测 7 单元属此类）。截断/改写无法靠搬迁逃逸：
-    要求源式**完整**内核作为子串出现。
-    """
+    """仅供交付覆盖普查使用。翻译门控按公式边界配对，不能查全文子串。"""
     s = "\n".join(re.sub(r"^\s*>?\s*", "", ln) for ln in body.split("\n"))
     s = _SPACING_RE.sub("", _strip_text_bodies(s))
     return re.sub(r"\$+", "", re.sub(r"\s+", "", s))
@@ -282,7 +300,7 @@ _OP_GLYPHS = {
 }
 
 
-def _op_named_in_source(span, flat_src):
+def _op_named_in_source(span, src_body):
     r"""「只有一个运算符」的行内式且该运算符在源文里在账 → 视为指代符号，不报。
 
     实测（abstract-algebra ch1/0017_desc_D8）：源书把复合运算印在散文列举里
@@ -295,60 +313,299 @@ def _op_named_in_source(span, flat_src):
     if not m:
         return False
     name = m.group(1)
-    return ("\\" + name) in flat_src or any(
-        g in flat_src for g in _OP_GLYPHS.get(name, ""))
+    return name in re.findall(r"\\([A-Za-z]+)|\\.", src_body) or any(
+        g in src_body for g in _OP_GLYPHS.get(name, ""))
 
 
-def _math_content_problems(src_body, tr_body, fname):
-    """判据 9/10：译文**公式内容**相对源文的丢失/截断，返回问题清单（纯函数）。
+_ATOM = r"(?:\\[A-Za-z]+|\\.|[^{}\\])"
+_SCRIPT_BRACE = re.compile(r"([_^])\{(" + _ATOM + r")\}")
+_SCRIPT = re.compile(r"[_^](?:\{(?:[^{}]|\{[^{}]*\})*\}|" + _ATOM + r")")
+_RELATION = re.compile(
+    r"!=|[<>]=?|[=≤≥≠∈∉]|\\(?:leq?|geq?|neq?|in|notin|subseteq|supseteq|equiv)(?![a-zA-Z])")
+_FENCE = re.compile(r"\\(?:\||[lr]?Vert\b)|\|")
+_VARIABLE = re.compile(r"(?:[a-zA-Z]|\\[A-Za-z]+)(?:[_^]\w)?")
+_SIMPLE_RHS = re.compile(r"-?(?:\d+(?:\.\d+)?|[a-zA-Z]|\\[A-Za-z]+)(?:[+-]\d+)?")
+_ORDINAL = re.compile(r"(.+)\^\{(?:\\(?:mathrm|text)\{th\}|th)\}")
+_SIGN = {">": r"正(?:数|的)?|大于\s*0|positive", "<": r"负(?:数|的)?|小于\s*0|negative",
+         "=": r"零|0|zero", r"\ne": r"非零|不为\s*0|nonzero"}
 
-    动机（2026-09-28 Etingof《Introduction to representation theory》ch1/0014 实测）：
-    翻译代理会凭「自己读到的」内容改写公式，而磁盘上的源其实是完整的——
-    `$f(xy) = f(x)f(y)$ for all $x, y \\in A$` 被写成半截 `$f(xy) = $`，整条定义丢了
-    一半。既有各判据全是**集合**对账（`\\tag` / 图片 / 条目编号 / 节号），公式**内容**
-    不在账上，故此类静默截断一路绿灯到 merge。
 
-    两条机械判据（都只**单向**判：译文多出公式不报，中文把代词显化为公式属正常）：
-    9. 源侧每一条显示式（`_norm_display_blocks` 归一后）都必须在译文里在位——先按**多重集
-       精确配对**，配不上再允许「整块搬进行内」的兜底（源式完整内核作为子串出现在
-       `_flatten_math` 摊平后的译文里）；
-    10. 译文行内 `$...$` 不得以悬空关系/二元运算符收尾（`$f(xy) = $` = 被截断）。
-    """
+def _inline_key(core):
+    """只在行内对应判断中允许 x_i / x_{i} 等等价写法。"""
+    core = re.sub(r"\\ast(?![A-Za-z]) ?", "*", core)
+    core = re.sub(r"\\varnothing(?![A-Za-z])", r"\\emptyset", core)
+    core = re.sub(r"\\var(Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)(?![a-zA-Z])", r"\\\1", core)
+    core = re.sub(r"\\(le|ge|ne)q(?![A-Za-z])", r"\\\1", core)
+    return _SCRIPT_BRACE.sub(r"\1\2", core)
+
+
+def _inline_pairs(body):
+    """保留原始表达式和行号供定位。折叠显示式时保留它占用的行数。"""
+    prose = _DISPLAY_RE.sub(lambda m: "\n" * m[0].count("\n"), body)
+    return [(_math_core(raw[1:-1]), raw, line)
+            for line, text in enumerate(prose.splitlines())
+            for raw in _INLINE_RE.findall(text)]
+
+
+def _sign_in_prose(lhs, op, text):
+    """关联到同一变量，别让另一变量的「为正」掩盖缺失的条件。"""
+    if op not in _SIGN or not re.fullmatch(r"[a-zA-Z]|\\[a-zA-Z]+", lhs):
+        return False
+    var = r"(?<![a-zA-Z\\])\$?" + re.escape(lhs) + r"\$?(?![a-zA-Z])"
+    word = "(?:" + _SIGN[op] + ")"
+    return bool(re.search(var + r"\s*(?:在[^$。，\n]{1,8})?(?:是|为|是一个|is )?\s*" + word +
+                          "|" + word + r"(?:的)?\s*" + var, text))
+
+
+def _inline_change(a, b):
+    """只判定可定位到同一主体的变动。拆分、合并和复杂改述另列复核。"""
+    if a == b:
+        return None
+    if _FENCE.sub("", a) == _FENCE.sub("", b):
+        return "范数或绝对值边界"
+    if a.rstrip("!") == b.rstrip("!"):
+        return "阶乘"
+    base = _SCRIPT.sub("", a)
+    if base and base == _SCRIPT.sub("", b) and _SCRIPT.findall(a) != _SCRIPT.findall(b):
+        return "上下标"
+    if (_RELATION.findall(a) != _RELATION.findall(b) and
+            _RELATION.sub("=", a).replace(" ", "") == _RELATION.sub("=", b).replace(" ", "")):
+        return "关系符"
+    # 同一等式左右结构均不变，只有右端一个数值变化（如 u_n+3 → u_n+4）。
+    if a.count("=") == b.count("=") == 1:
+        lhs, rhs = a.split("=")
+        other_lhs, other_rhs = b.split("=")
+        if lhs and lhs == other_lhs and rhs != other_rhs:
+            aa = re.split(r"(\d+(?:\.\d+)?)", rhs)
+            bb = re.split(r"(\d+(?:\.\d+)?)", other_rhs)
+            if (aa[::2] == bb[::2] and len(aa) == len(bb)
+                    and sum(x != y for x, y in zip(aa, bb)) == 1):
+                return "关系式右端数值"
+    left, right = _RELATION.search(a), _RELATION.search(b)
+    if (left and right and left.start() and left[0] == right[0]
+            and a[:left.start()] == b[:right.start()]
+            and _SIMPLE_RHS.fullmatch(a[left.end():].strip())
+            and _SIMPLE_RHS.fullmatch(b[right.end():].strip())):
+        return "关系式右端"
+    return None
+
+
+def _missing_condition(key, nearby, target, extra):
+    """仅剩变量或整个简单条件消失。若两边拆开出现在译文里，改由人工复核。"""
+    rel = _RELATION.search(key)
+    if not rel:
+        return False
+    lhs, rhs = key[:rel.start()], key[rel.end():].strip()
+    if not (_VARIABLE.fullmatch(lhs) and _SIMPLE_RHS.fullmatch(rhs)):
+        return False
+    if any(key == k for k, _, _ in target):
+        return False  # 重复提及次数有差异，另列复核
+    # $a \in P$ 常译成「$P$ 的元素 $a$」，换行和语序都可能不同。
+    operands = {k for k, _, _ in extra}
+    if {lhs, rhs} <= operands or (rel[0] == r"\in" and lhs in operands and rhs in nearby):
+        return False
+    # 同一等式链中的首尾项，或把条件移进更长的公式，仅作复核。
+    for k in operands:
+        if (rel[0] == "=" and k.startswith(lhs + "=") and k.endswith("=" + rhs)
+                or key in re.split(r"[,\[\]]|\\mid\s*", k)
+                or key in re.split(r"=", k)):
+            return False
+    if rel[0] == "=" and rhs in operands and lhs in nearby and "为" in nearby:
+        return False
+    if rel[0] == r"\in" and re.search(re.escape("$" + rhs + "$") + r"\s*中(?:的)?元素", nearby):
+        return False
+    if rel[0] in ("<", ">") and re.search(
+            (r"小于" if rel[0] == "<" else r"大于") + r"\s*\$?" + re.escape(rhs)
+            + r"\$?\s*的[\u4e00-\u9fff]", nearby):
+        # 如「小于 z 的素因子」可能以名词代替变量，只能复核。
+        return False
+    # 只查同一分句中的文字改述。旁句中无关的 0 不能证明 x>0 仍在。
+    def operand(m):
+        term = _inline_key(_math_core(m[0][1:-1]))
+        return term if term in (lhs, rhs) else " "
+
+    prose = _INLINE_RE.sub(operand, nearby)
+    for clause in re.split(r"[。\n；;！？]", prose):
+        if lhs in clause and (rhs in clause or re.search(
+                r"等于|属于|趋于|大于|小于|非零|为零|取值|有限|不超过|至少", clause)):
+            return False
+    return True
+
+
+def _contextual_change(reason, raw, translated, sentence, target_line):
+    """检查是否有移到公式外的否定、序数或标点。仅进入复核，不能证明二者等价。"""
+    expr = re.escape(raw)
+    if reason == "关系符":
+        ops = [_RELATION.findall(_inline_key(x)) for x in (raw, translated)]
+        if any(len(xs) != 1 for xs in ops) or {xs[0] for xs in ops} not in (
+                {"=", r"\ne"}, {"<", r"\ge"}, {">", r"\le"}, {r"\in", r"\notin"}):
+            return False
+        return bool(re.search(r"(?:\bnot have|\bother than|\bexcept)\s+" + expr + "|" +
+                              expr + r"\s+for no\b", sentence, re.I))
+    if reason == "阶乘":
+        return bool(re.search(r"\\,\s*!\s*\$$", raw) and translated + "！" in target_line)
+    if reason == "范数或绝对值边界":
+        return bool(re.search(r"norm of\s*" + expr, sentence, re.I))
+    if reason == "上下标":
+        ordinal = _ORDINAL.fullmatch(raw[1:-1].replace(" ", ""))
+        return (bool(ordinal and ordinal[1] == translated[1:-1].strip())
+                or raw + "'s" in sentence)
+    return False
+
+
+def _inline_deltas(source, target, src_body, tr_body, fname, review):
+    """先匹配完整式，允许语序调换。同式多次出现时优先匹配相邻行。"""
+    src = [(_inline_key(k), raw, pos) for k, raw, pos in source if k]
+    tgt = [(_inline_key(k), raw, pos) for k, raw, pos in target if k]
+    # 先保留同一行的完全匹配，避免前面删去的 x 抢走后面另一句的 x。
+    anchors = defaultdict(Counter)
+    local = Counter((key, pos) for key, _, pos in tgt)
+    unmatched = []
+    for row in src:
+        loc = row[0], row[2]
+        if local[loc]:
+            local[loc] -= 1
+            anchors[row[2]][row[2]] += 1
+        else:
+            unmatched.append(row)
+    if not unmatched:
+        return []
+    matches = defaultdict(list)
+    for row in tgt:
+        loc = row[0], row[2]
+        if local[loc]:
+            matches[row[0]].append(row)
+            local[loc] -= 1
+    missing = []
+    for key, raw, line in unmatched:
+        pool = matches[key]
+        if pool:
+            hit = min(pool, key=lambda row: abs(row[2] - line))
+            pool.remove(hit)
+            if hit[2] >= 0:
+                anchors[line][hit[2]] += 1
+        else:
+            missing.append((key, raw, line))
+    extra = [row for pool in matches.values() for row in pool]
+    changes, uncertain = [], []
+    lines = tr_body.splitlines()
+    src_lines = src_body.splitlines()
+    for key, raw, line in missing:
+        # 用同一句中已精确配对的公式定位译行，容纳换行、插段和条目换序。
+        rows = anchors[line].most_common(2)
+        center = rows[0][0] if rows and (len(rows) == 1 or rows[0][1] > rows[1][1]) else line
+        nearby = "\n".join(lines[max(center - 1, 0):center + 2])
+        # x_i 和 x_j 可合并成 $x_i,x_j$。仅完整的列表项或关系式操作数可作旁证。
+        # 不把 $x=y^2$ 的前缀当成 $x=y$。
+        if any(key in k.split(",") or key in re.split(r"\\(?:notin|in)(?![a-zA-Z])\s*", k)
+               for k, _, pos in extra if abs(pos - center) <= 1):
+            uncertain.append(raw)
+            continue
+        # 仅有一对余项时允许跨行。多对余项要求最近行只有一个同主体候选。
+        candidates = []
+        for i, (other, _, pos) in enumerate(extra):
+            if abs(pos - center) <= 1 or len(missing) == len(extra) == 1:
+                reason = _inline_change(key, other)
+                if reason:
+                    candidates.append((abs(pos - center), i, reason))
+        if candidates:
+            candidates.sort()
+            if len(candidates) == 1 or candidates[0][0] < candidates[1][0]:
+                _, i, reason = candidates[0]
+                _, text, pos = extra.pop(i)
+                if _contextual_change(reason, raw, text, src_lines[line], lines[pos] if pos >= 0 else ""):
+                    uncertain.append(f"{raw} → {text}")
+                else:
+                    changes.append(f"{reason} {raw} → {text}")
+                continue
+        rel = _RELATION.search(key)
+        if rel and key[rel.end():].strip() == "0" and _sign_in_prose(key[:rel.start()], rel[0], nearby):
+            continue
+        if _missing_condition(key, nearby, tgt, extra):
+            changes.append(f"条件缺失 {raw}")
+        else:
+            uncertain.append(raw)
+
+    if review is not None and uncertain:
+        review.append(f"单元 {fname} 行内公式需复核（拆分、改述或缺失）：{'；'.join(uncertain)}")
+    if changes:
+        return [f"单元 {fname} 行内公式内容不一致：{'；'.join(changes)}"]
+    return []
+
+
+def _math_content_problems(src_body, tr_body, fname, *, review=None):
+    """判据 9/10。每个完整译式只能抵扣一次。保留原始公式作为诊断证据。"""
     out = []
-
-    # 9) 显示式内容丢失 / 被改写。精确配对失败 → 查摊平子串（块↔行内搬迁豁免），
-    #    两者都失败才算真丢失/被改写。
-    pool = list(_norm_display_blocks(tr_body))
+    src_inline, tr_inline = _inline_pairs(src_body), _inline_pairs(tr_body)
     tr_pairs = _norm_display_pairs(tr_body)
-    flat_tr = _flatten_math(tr_body)
+    blocks = Counter(blk for blk, _ in tr_pairs)
+    # 优先留给原有行内式。否则一份译文会同时为行内式和显示式作证。
+    spare = Counter(k for k, _, _ in tr_inline) - Counter(k for k, _, _ in src_inline)
+    moved = Counter()
     lost = []
-    for blk, raw in _norm_display_pairs(src_body):
-        if blk in pool:
-            pool.remove(blk)
-            continue
-        core = blk[2:-2] if (blk.startswith("$$") and blk.endswith("$$")) else blk
-        if core and core in flat_tr:
-            continue
-        lost.append(_lost_block_text(blk, raw, tr_pairs))
+    src_pairs = _norm_display_pairs(src_body)
+    for blk, raw in src_pairs:
+        core = blk[2:-2]
+        if blocks[blk]:
+            blocks[blk] -= 1
+        elif core and moved[core] < spare[core]:
+            moved[core] += 1
+        else:
+            lost.append(_lost_block_text(blk, raw, tr_pairs))
     if lost:
         out.append("单元 %s 显示公式在译文里丢失/被改写（须逐字节照抄源）：%s"
                    % (fname, "；".join(lost)))
 
-    # 10) 行内式半截。**仅判译文新造**的悬空式：源书本就那样写的（`$V \otimes$` 指
-    # 「张量函子」、`$\subseteq$` 指「包含关系」，本书实测两处）属印面照抄，不报；
-    # 真正被砍半截的 `$f(xy) = $` 在源的行内式集合里无配对 → 报。
-    attested = set(_norm_inline_spans(src_body))
-    flat_src = _flatten_math(src_body)
-    dang = [s[:40] for s in _norm_inline_spans(tr_body)
-            if _DANGLING_RE.search(s[1:-1]) and s not in attested
-            and not _op_named_in_source(s, flat_src)]
+    # 悬空判据按源式原文取证。删去 \text 或上下标的括号会把完整公式误判为残式。
+    attested = {re.sub(r"\s+", "", raw) for _, raw, _ in src_inline}
+    dang = [raw for _, raw, _ in tr_inline
+            if _DANGLING_RE.search(raw[1:-1].rstrip())
+            and re.sub(r"\s+", "", raw) not in attested
+            and not _op_named_in_source("$" + raw[1:-1].strip() + "$", src_body)]
     if dang:
         out.append("单元 %s 行内公式被截断（以悬空运算符收尾且源文无此式）：%s"
                    % (fname, "；".join(dang[:4])))
+
+    available = []
+    for row in tr_inline:
+        if moved[row[0]]:
+            moved[row[0]] -= 1
+        else:
+            available.append(row)
+    for blk, raw in tr_pairs:
+        if blocks[blk]:
+            blocks[blk] -= 1
+            available.append((blk[2:-2], raw, -1))
+    # 已匹配的源行内式可能移到显示块。只审查核销后仍多出的显示式。
+    inline_needed = Counter(_inline_key(k) for k, _, _ in src_inline)
+    inline_needed.subtract(_inline_key(k) for k, _, pos in available if pos >= 0)
+    source_keys = {_inline_key(k) for k, _, _ in src_inline}
+    source_keys.update(_inline_key(k[2:-2]) for k, _ in src_pairs)
+    for core, raw, pos in available:
+        if pos != -1:
+            continue
+        key = _inline_key(core)
+        if inline_needed[key] > 0:
+            inline_needed[key] -= 1
+            continue
+        # 同一对简单操作数上的互斥关系。其余增补可能源自拆式，保留原式供复核。
+        match = _RELATION.search(key)
+        if match and key not in source_keys:
+            lhs, rhs = key[:match.start()], key[match.end():]
+            opposite = {"<": (">", "=", r"\ge", "≥"), ">": ("<", "=", r"\le", "≤"),
+                        "=": ("<", ">", r"\ne", "≠"), r"\ne": ("=",), "≠": ("=",),
+                        r"\ge": ("<",), r"\le": (">",), "≥": ("<",), "≤": (">",)}
+            if (_VARIABLE.fullmatch(lhs) and _SIMPLE_RHS.fullmatch(rhs.strip())
+                    and any(lhs + op + rhs in source_keys for op in opposite.get(match[0], ()))):
+                out.append(f"单元 {fname} 译文新增与源文矛盾的显示公式：{raw}")
+                continue
+        if review is not None:
+            review.append(f"单元 {fname} 译文额外显示公式需复核：{raw}")
+    out.extend(_inline_deltas(src_inline, available, src_body, tr_body, fname, review))
     return out
 
 
-def _labels(body):
+def _labels(body, *, exercise_key=None, numbered_set=False, proof_refs=None):
     """粗体标签内部的条目编号集合（只认标签内，不认正文里的数字编号）。
 
     🔴 先掩掉全部数学再取粗体段（2026-10-22 real-analysis ch4/0031、ch8/0005 实测）：
@@ -362,10 +619,24 @@ def _labels(body):
     s = re.sub(r"\$\$[\s\S]*?\$\$", " ", body)
     s = re.sub(r"\$[^$\n]*\$", " ", s)
     out = set()
+    # 裸序号只认单级练习单元的首行；绝不能将正文列表的 1. 当成条目号。
+    if re.fullmatch(r"\d+[a-z]?", str(exercise_key)):
+        head = _EXERCISE_HEAD.match(s)
+        if head:
+            out.add(head[1])
     for m in _BOLD_RE.finditer(s):
-        n = _NUM_IN_LABEL_RE.search(m.group(1)) or _SINGLE_IN_LABEL.match(m.group(1))
-        if n:
-            out.add(n.group(1))
+        label = re.sub(r"\[[^\]]*\]", "", m[1])
+        n = (_SINGLE_IN_LABEL.match(label) or _NUMBER_FIRST.match(label)
+             or _NUM_IN_LABEL_RE.search(label))
+        # 译文可为裸 Exercises 补注所属节；源文明确写 Problem Set N 时才核对该节号。
+        if not n and numbered_set:
+            n = _SET_SECTION.match(label)
+        proof = _PROOF_TITLE.search(label)
+        # “Proof of Theorem 2.1” 只引用定理；“3.2 Proof of …” 自身仍有编号。
+        if proof and proof_refs is not None:
+            proof_refs.update(_PROOF_NUMBER.findall(label))
+        if n and (not proof or n.start(1) < proof.start()):
+            out.add(n[1].replace("–", "-"))
     return sorted(out)
 
 
@@ -459,6 +730,8 @@ def pair_units(su, tu):
         a, b = src_by.get(fname), tgt_by.get(fname)
         if a is None or b is None:
             continue                               # 缺对已由上面两条报出
+        if (a.get("merge") is False) != (b.get("merge") is False):
+            problems.append(f"单元 {fname} 源译 merge 开关不一致，实际入稿范围不同")
         for fld in PAIR_FIELDS:
             if str(a.get(fld) or "") != str(b.get(fld) or ""):
                 problems.append("单元 %s %s 不一致：源 %r / 译 %r"
@@ -476,7 +749,7 @@ def pair_units(su, tu):
     return problems, pairs
 
 
-def check_chapter_parity(ext, ch_key):
+def check_chapter_parity(ext, ch_key, *, review=None, target=None):
     """比对单章源单元与翻译单元。返回 (ok, problems)。"""
     prime_chapter_kinds(ext)  # 被当库调用时同样保证补篇/附录目录名正确
     src_dir = os.path.join(ext, _ac.OUT_DIR_NAME, SRC_SUB, unit_dir_name(ch_key))
@@ -485,14 +758,25 @@ def check_chapter_parity(ext, ch_key):
         return False, [f"{chapter_label(ch_key)} 源 manifest.json 缺失"]
     src = json.loads(smp.read_text(encoding="utf-8-sig"))
     problems = []
-    for lang in targets(src.get("language", "en")):
-        ok, messages = _check_target(ext, ch_key, src_dir, lang)
+    try:
+        required = targets(src.get("language"))
+    except ValueError as exc:
+        return False, [str(exc)]
+    if target is not None:
+        if target not in required:
+            return False, [f"{chapter_label(ch_key)} 不需要 {target} 译稿"]
+        required = (target,)
+    for lang in required:
+        notes = [] if review is not None else None
+        ok, messages = _check_target(ext, ch_key, src_dir, lang, review=notes)
+        if notes:
+            review.extend(f"[{lang}] {note}" for note in notes)
         if not ok:
             problems.extend([f"[{lang}] {m}" for m in messages])
     return (False, problems) if problems else (True, [f"{chapter_label(ch_key)} 翻译同构通过"])
 
 
-def _check_target(ext, ch_key, src_dir, lang):
+def _check_target(ext, ch_key, src_dir, lang, *, review=None):
     tgt_dir = os.path.join(ext, _ac.OUT_DIR_NAME, units_for(lang), unit_dir_name(ch_key))
     problems = []
     if not os.path.isdir(tgt_dir):
@@ -504,9 +788,12 @@ def _check_target(ext, ch_key, src_dir, lang):
         src_m = json.load(f)
     with open(tmp, encoding="utf-8-sig") as f:
         tgt_m = json.load(f)
-    if tgt_m.get("language", lang) != lang:
+    if tgt_m.get("language") != lang:
         return False, [f"{tgt_dir} 清单语言与目标语言不符"]
     su, tu = src_m.get("units") or [], tgt_m.get("units") or []
+
+    if not all(isinstance(rows, list) and rows for rows in (su, tu)):
+        return False, [f"{chapter_label(ch_key)} 源译清单均须包含非空 units 列表"]
 
     # 1) 单元配对 + 字段一致（判据本体 = `pair_units`，负向测试见其文档）
     _pair_problems, pairs = pair_units(su, tu)
@@ -547,7 +834,7 @@ def _check_target(ext, ch_key, src_dir, lang):
                 problems.append("单元 %s 未翻译：%s" % (a["file"], p))
 
         # 9) / 10) 公式内容对账（纯函数，判据与负向测试见 _math_content_problems）
-        problems.extend(_math_content_problems(sb, tb, a["file"]))
+        problems.extend(_math_content_problems(sb, tb, a["file"], review=review))
 
         # 2) \tag 一致
         st, tt = _collect(sb, _TAG_RE), _collect(tb, _TAG_RE)
@@ -562,12 +849,23 @@ def _check_target(ext, ch_key, src_dir, lang):
             problems.append("单元 %s 图片不一致：源 %s / 译 %s" % (a["file"], si, ti))
         # 4) 节号一致（section 单元）
         if utype == "section":
-            ss, ts = _collect(sb, _SEC_RE), _collect(tb, _SEC_RE)
+            ss = _section_numbers(sb, a.get("key"))
+            ts = _section_numbers(tb, b.get("key"))
             if ss != ts:
                 problems.append("单元 %s 节号不一致：源 %s / 译 %s" % (a["file"], ss, ts))
         # 5) 编号项标签编号一致（item / exercise 单元）
         if utype in ("item", "exercise"):
-            sl, tl = _labels(sb), _labels(tb)
+            exercise_key = a.get("key") if utype == "exercise" else None
+            src_refs, tr_refs = set(), set()
+            sl = _labels(sb, exercise_key=exercise_key, proof_refs=src_refs)
+            tl = _labels(tb, exercise_key=exercise_key, proof_refs=tr_refs,
+                         numbered_set=bool(re.search(r"\*\*Problem Set\s+\d", sb, re.I)))
+            # 引文移出粗体是排版差异。两边都给出了证明对象时，仍须核对是否改号。
+            src_refs.difference_update(sl)
+            tr_refs.difference_update(tl)
+            if src_refs and tr_refs and src_refs != tr_refs:
+                problems.append("单元 %s 证明标题引用编号不一致：源 %s / 译 %s"
+                                % (a["file"], sorted(src_refs), sorted(tr_refs)))
             if sl != tl:
                 problems.append("单元 %s 条目编号不一致：源 %s / 译 %s" % (a["file"], sl, tl))
         # 6) 源单元漂移（派生后源又被改 → 译文与源已不同步）。
@@ -589,7 +887,8 @@ def _check_target(ext, ch_key, src_dir, lang):
 
 
 def main():
-    argv = sys.argv[1:]
+    show_review = "--review-inline" in sys.argv[1:]
+    argv = [a for a in sys.argv[1:] if a != "--review-inline"]
     if not argv:
         print(__doc__)
         return 2
@@ -609,7 +908,10 @@ def main():
         return 2
     all_ok = True
     for k in keys:
-        ok, detail = check_chapter_parity(ext, k)
+        review = [] if show_review else None
+        ok, detail = check_chapter_parity(ext, k, review=review)
+        for item in review or ():
+            print(f"[REVIEW] {chapter_label(k)} {item}")
         if ok:
             print("[PASS] " + detail[0])
         else:

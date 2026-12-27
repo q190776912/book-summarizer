@@ -305,7 +305,9 @@ def chap_mds(book_dir, ch):
     out = []
     ch_s = str(ch)
     lab = _appendix_letter(book_dir, ch)
-    for fn in sorted(os.listdir(book_dir)):
+    from lib.delivery_names import edition
+    for filename in sorted(os.listdir(book_dir)):
+        _, fn = edition(filename)
         if not fn.endswith(".md"):
             continue
         low = fn.lower()
@@ -315,11 +317,11 @@ def chap_mds(book_dir, ch):
             rest = fn[len("chapter") + len(ch_s):]
             en_ok = (rest == "" or not rest[0].isdigit())
         if fn.startswith(f"第{ch}章") or fn.startswith(f"第{ch}_") or en_ok:
-            out.append(os.path.join(book_dir, fn))
+            out.append(os.path.join(book_dir, filename))
             continue
         # Appendix units: Appendix{L}_*.md / 附录{L}_*.md
         if lab and (fn.startswith(f"Appendix{lab}_") or fn.startswith(f"附录{lab}")):
-            out.append(os.path.join(book_dir, fn))
+            out.append(os.path.join(book_dir, filename))
     return out
 
 

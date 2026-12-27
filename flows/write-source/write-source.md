@@ -266,6 +266,8 @@
      ```bash
      python flows/write-source/script/merge_units.py "<extract_dir>" --all
      ```
+     合并会先核对本批的单元、实际入稿正文和输出路径。空章、损坏的结构契约、语种不符或输出重名会在发布前拦截。单章输出优先使用 `-o`，其次使用 `final_md`。每份文件单独原子替换。重建时 `--keep-done` 会保留自定义文件名和已保留单元的 `merge` 设置。
+
      默认 `--units-dir units`（源单元）。🔴 **门控强制到脚本层**：拼接前默认先跑源章
      `gate_units` 门控，任一源单元未改好即直接报错拒绝拼接。按 manifest 顺序读取全部源
      单元拼接为源语言章 md（英文书 `ChapterN_*.md` / 中文书 `第N章_*.md`，附录
@@ -373,7 +375,8 @@
      拼接前默认先跑翻译单元 `gate_units` 门控，任一翻译单元未改好即拒绝拼接；按 manifest
      顺序拼接为 `第N章_*.md`（译），并按 V-F 重建 `---` 分隔线。合并形态译文 md > 60000
      字符须随即跑 `tools/split_chapters.py` 按节拆分（规则3，同步骤 6(b)）。
-   - 末步 `verify_chapter.py --all`（不带 `--only-lang`）对**源 + 译两组 md** 全量复检——
+   - 拼译稿时，单章与批量都核对目标语种的同构性。初始化翻译清单会继承源单元的 `merge: false`，源译排除集合必须相同。用 `--all --units-dir units-translate` 一次拼接所需译稿。第三语言原书会同时生成中文和英文译稿。
+   - 末步 `verify_chapter.py --all`（不带 `--only-lang`）对**源稿与各目标语种**全量复检——
      源版已在步骤 6 单独校过，此处再全量跑一遍确保翻译改动 / 拼接 / 拆分未引入回归。未过
      层的修复纪律同步骤 6(c)（🔴 全层 `--fix` 默认禁用，须 `--fix --fix-force` +
      PREFLIGHT；B/O 缺号经 `backfill_ordinals.py` 写回归属单元；至多 2 次仍不过则继续修，
@@ -431,6 +434,9 @@
 - `flows/write-source/script/backfill_ordinals.py`：校验复检的回填落点——把 verify 的 B 层（条目缺号，权威检测在步骤 3 structure 完整性闸门、步骤 6 源版 / 步骤 8 全量复检）/ O 层（子项缺号，仅拼接后章 md 校验）缺口**写回归属单元 `.md`**（门控不冗余重跑 B/O，统一在拼接后校验 + 回填；源版问题在步骤 6 回填修源单元、译文生成前）。`--dry-run` 只报告、`--apply` 写盘、幂等；归属由 `merge_chapter_map` 的 line→unit 映射保证，不跨单元串味。
 - `flows/write-source/script/init_translate_units.py`：步骤 7(a) 翻译清单初始化（仅生成 `units-translate/ch{N}/manifest.json` 元数据 + `src_hash`，**不复制正文**；`--scaffold` 可选补源文骨架；内置源章门控硬闸；中文书自动跳过）。
 - `flows/write-source/script/check_translate_parity.py`：步骤 7(c) 同构闸（🔴 单元**按 `file` 配对**（判据本体 = 纯函数 `pair_units`）后比 `id`/`type`/`key`/`name` 与 `\tag` 集合 / 图片集合 / 编号项标签编号 1:1 相等；漂移检测基于清单初始化时快照的 `src_hash`）。**为何不按 manifest 下标 zip**：Kreyszig 泛函分析 ch4 实测两侧文件集合完全相同、仅 D-注单元与节标题先后差 26 个位置，zip 把 26 对**无关**单元配成「字段不一致」假阳（该章字段本就全等）并跳过真正该比的一对；顺序不同本身是真缺陷（`merge_units` 各按自己那侧的 `units` 次序拼接 → 源/译交付 md 阅读顺序分叉），现单列一条只报一次。判据测试 `tests/test_translate_parity_pair_by_file.py`（含该章形态的最小复现 + 漏译/多余/改名/同名重复四类）。
+  - **节号与条目号**：只从节标题识别印刷序号。遇到空键或 `U*` 这类无编号节，要区分冠词、标题变量和明确的字母序号。粗体条头内的单级编号允许句末点，习题可用登记的单级序号起头。条目本号与证明引用分开核对，方括号里的文献号不计入条目。
+  - **公式核对**：显示式与行内式按完整公式匹配，每份译式只用一次。允许整式移入行内，须保留阶乘、比较符及式内次序。行内式先匹配相同内容，再根据附近已匹配的公式定位上下标、范数边界、关系符等改动及缺失条件。译文新增指代变量不单独报错。
+  - **另查改述**：在 `check_translate_parity.py <extract_dir> [ch ...]` 后加 `--review-inline` 可打印 `[REVIEW]`，供核对拆分、合并、文字化或额外显示公式等暂时无法确定的差异。复核项标明目标语种。这些提示不改变退出码。遇到 `[FAIL]`，先核对源、译单元和原书，再确定应改哪一侧。回归测试见 `script/tests/test_translate_parity_regression.py`。
   - 🔴 **判据 9 的两处修订（2026-10-20 随机过程 ch5/0031 等 6 处实测）**：
     ① 「句末标点习惯差异放行」这条豁免原先只由块尾锚定的 `_TAIL_PUNCT_RE` 实现，而**带编号的
       显示式尾部是 `\tag{9.1}`**，标点坐在它前面 → 豁免对全部编号式失效，`.` vs `,` / 丢标点被
@@ -446,7 +452,7 @@
     章目录 / 32292 对配对单元只读跑一遍 `_math_content_problems`，判据 9/10 合计**只剩 3 对红**；
     逐对回印面与磁盘核真值后落三处改版 + 两处数据修，改后再跑同一普查 = **0 红 / 新增红 0**。
     ① **间距命令归一掉**（`_SPACING_RE`，同时接进 `_norm_display_blocks` 与 `_flatten_math`）：
-      译文为中文句读补的 `\quad` / `\qquad` / `,`/`;`/`:>`/`~` 是散文胶合，不是公式内容
+      译文为中文句读补的 `\quad` / `\qquad` / `\,` / `\;` / `\:` / `\!` / `~` 可归一。`\:` 后的 `>` 与未转义的 `!` 必须保留
       （实测 `x + yi \text{ is normalized if } x > 0` ↔ `\text{是规范化的}\quad\text{若}\quad x>0`）。
       两条归一化**对两侧同删 = 构造上单调安全**（原先相等的不会变不等），实测新增红 0。
     ② **`\text{}` 参数体改按花括号配平摘取**（`_strip_text_bodies` + `_text_group_end`，`_TEXT_RE` 已删）：

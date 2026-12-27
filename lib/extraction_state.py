@@ -1,5 +1,7 @@
 """Shared page count, extraction status and MM repair evidence for both OCR entry points."""
+import hashlib
 import json
+import warnings
 import os
 import tempfile
 import uuid
@@ -102,7 +104,25 @@ def check_audit_run(ex, manifest, *, final=False):
         raise ValueError("空清单缺少零条目审计记录")
 
 
-def pending_pages(ex, pdf, count):
+def _pdf_digest(pdf):
+    digest = hashlib.sha256()
+    with open(pdf, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _check_pdf_version(meta, pdf):
+    expected = meta.get("pdf_sha256")
+    if expected:
+        if _pdf_digest(pdf) != expected:
+            raise ValueError("PDF 内容已变化，禁止复用旧页。请用新目录或 --force 全量重提。")
+    else:
+        warnings.warn(f"{pdf} 的旧提取状态无内容指纹，无法确认版本。建议全量重提。",
+                      RuntimeWarning, stacklevel=2)
+
+
+def pending_pages(ex, pdf, count, *, replace_all=False):
     """Old page files can survive a failed --force batch. Never resume past them."""
     state = Path(ex) / STATE
     if not state.is_file():
@@ -110,14 +130,17 @@ def pending_pages(ex, pdf, count):
     meta = read_state(ex)
     if meta.get("pdf") != Path(pdf).name or meta.get("pages") != count:
         raise ValueError("输出目录属于不同 PDF 或页数已变，请选择新的 --extract-dir")
+    if not replace_all:
+        _check_pdf_version(meta, pdf)
     return set(meta.get("pending", ()))
 
 
 def start(ex, pdf, count, log, ranges):
-    pending = pending_pages(ex, pdf, count)
     replacing = set()
     for lo, hi in ranges:
         replacing.update(range(lo, hi + 1))
+    full = replacing == set(range(1, count + 1))
+    pending = pending_pages(ex, pdf, count, replace_all=full)
     pending.update(replacing)
     invalidate(ex, Path(pdf).resolve().parent, log)
     record(ex, pdf, count, "running", pending, new_run=True)
@@ -128,9 +151,17 @@ def start(ex, pdf, count, log, ranges):
 def record(ex, pdf, count, status, pending, *, new_run=False):
     if pending and status == "complete":
         status = "incomplete"
-    run = uuid.uuid4().hex if new_run else read_state(ex).get("ocr_run")
-    write_json(Path(ex) / STATE, {"pdf": Path(pdf).name, "pages": count, "ocr_run": run,
-                                 "status": status, "pending": sorted(pending)})
+    old = read_state(ex)
+    run = uuid.uuid4().hex if new_run else old.get("ocr_run")
+    data = {"pdf": Path(pdf).name, "pages": count, "ocr_run": run,
+            "status": status, "pending": sorted(pending)}
+    if new_run:
+        data["pdf_sha256"] = _pdf_digest(pdf)
+    elif old.get("pdf_sha256"):
+        data["pdf_sha256"] = old["pdf_sha256"]
+        if status == "complete":
+            _check_pdf_version(old, pdf)
+    write_json(Path(ex) / STATE, data)
 
 
 def confirm_batch(ex, lo, hi, pending):
@@ -178,7 +209,11 @@ def check_count(book_dir, folder, actual):
         pdfs = [p for p in pdfs if Path(folder).name in p.stem]
         if len(pdfs) != 1:
             raise ValueError("多册 PDF 无法唯一匹配，请按册运行 extract_pipeline --extract-dir")
+    if meta.get("pdf_sha256") and not pdfs:
+        raise ValueError(f"找不到提取用 PDF {source}，无法核验版本")
     if pdfs:
+        if meta:
+            _check_pdf_version(meta, pdfs[0])
         import pymupdf
         with pymupdf.open(str(pdfs[0])) as pdf:
             if expected is not None and expected != pdf.page_count:

@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 
+from lib.delivery_names import section_number, section_sort
 from lib.translation_targets import targets, units_for, language
 
 from data.book_structure.book_structure import (
@@ -214,11 +215,12 @@ class physical_evidence:
         root = physical_evidence._page_nums(ex)
         if root:
             dirs.append(("", root))
-        from lib.page_dir import volume_dirs
-        for d in volume_dirs(ex):
+        from lib.page_dir import expected_volume_dirs
+        for d in expected_volume_dirs(ex):
             nums = physical_evidence._page_nums(d)
-            if nums:
-                dirs.append((os.path.basename(d), nums))
+            if not nums:
+                return False, f"{os.path.basename(d)} 已登记为分册但无页面，须检查提取状态"
+            dirs.append((os.path.basename(d), nums))
         if not dirs:
             return False, "无 page_*.json（根目录与各册子目录均无）"
         for name, nums in dirs:
@@ -271,12 +273,12 @@ class physical_evidence:
     @staticmethod
     def mm_repair_complete(book_dir, extract_dir):
         from lib.extraction_state import check_repair
-        from lib.page_dir import volume_dirs
+        from lib.page_dir import expected_volume_dirs
         ex = physical_evidence._extract_dir(book_dir, extract_dir)
         ok, detail = physical_evidence.pages_all_landed(book_dir, ex)
         if not ok:
             return False, detail
-        folders = ([ex] if physical_evidence._page_nums(ex) else []) + volume_dirs(ex)
+        folders = ([ex] if physical_evidence._page_nums(ex) else []) + expected_volume_dirs(ex)
         for folder in folders:
             ok, detail = check_repair(folder)
             if not ok:
@@ -469,19 +471,7 @@ class physical_evidence:
 
     @staticmethod
     def _sec_num(fn):
-        """节文件名中的节号（第N章_M_*.md / ChapterN_M_*.md）；合并文件返回 None。"""
-        base = re.sub(r"^Original-[a-z0-9-]+-", "", os.path.basename(fn))
-        m = None
-        if base.startswith("第") and "章" in base:
-            m = re.match(r"^第\d+章_?(\d+(?:\.\d+)*)", base)
-        else:
-            m = re.match(r"^Chapter\d+_([\d.]+)", base)
-        if not m:
-            return None
-        sec = m.group(1)
-        if not sec or sec.endswith("."):
-            return None
-        return sec
+        return section_number(fn)
 
     @staticmethod
     def _md_group(book_dir, key):
@@ -515,7 +505,7 @@ class physical_evidence:
             return merged
         secs = [(f, physical_evidence._sec_num(f)) for f in uniq]
         secs = [(f, n) for f, n in secs if n]
-        secs.sort(key=lambda x: tuple(int(p) for p in x[1].split(".")))
+        secs.sort(key=lambda x: section_sort(x[1]))
         return [f for f, _ in secs]
 
     @staticmethod
@@ -1154,7 +1144,7 @@ class physical_evidence:
             return merged
         secs = [(f, physical_evidence._sec_num(f)) for f in uniq]
         secs = [(f, n) for f, n in secs if n]
-        secs.sort(key=lambda x: tuple(int(p) for p in x[1].split(".")))
+        secs.sort(key=lambda x: section_sort(x[1]))
         return [f for f, _ in secs]
 
     @staticmethod
@@ -1191,16 +1181,17 @@ class physical_evidence:
         """
         if len(langs) < 2:
             return []
-        forms = {}
+        forms, out = {}, []
         for lang in langs:
             files = physical_evidence._md_group_lang(book_dir, key, lang)
             if not files:
                 continue                        # 缺组由 missing 分支判，不在本闸重复报
-            secs = sorted({s for s in (physical_evidence._sec_num(f) for f in files) if s})
+            secs = sorted(filter(None, map(section_number, files)), key=section_sort)
+            if len(secs) != len(set(secs)):
+                out.append(f"[{chapter_label(key)}] {lang} 有重复节号，请先核对节文件")
             forms[lang] = secs
         split = [l for l, s in forms.items() if s]
         merged = [l for l, s in forms.items() if not s]
-        out = []
         if split and merged:
             ref = split[0]
             mfile = os.path.basename(physical_evidence._md_group_lang(

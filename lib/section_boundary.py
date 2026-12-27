@@ -27,6 +27,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from data.page_json.page_json import PageJson
 
 HEADING_RE = re.compile(r'^(#{1,6})\s+(.*\S)\s*$')
 BOLD_LEAD_RE = re.compile(r'^\s*(?:>\s*)?\*\*(?P<t>.+?)\*\*(?P<rest>.*)$')
@@ -924,7 +925,7 @@ class PageCtx:
                     t = t.get('text', '')
                 if not isinstance(t, str):
                     continue
-                poly = b.get('poly') or [0, 0]
+                poly = PageJson.flat_poly(b.get('poly'))
                 y = poly[1] if len(poly) > 1 else 0
                 nm = norm_alnum(t)
                 if nm and y >= PAGE_HEADER_Y:

@@ -47,6 +47,8 @@ import re
 import sys
 import time
 import argparse
+from lib.delivery_names import edition, merged_key, section_number
+from lib.extraction_state import write_text
 
 DEFAULT_THRESHOLD = 60000
 
@@ -84,20 +86,33 @@ def _chapter_prefix(num, lang):
 
 
 def chapter_num_from_filename(fn):
-    """返回 (章号 int, 语言 'zh'/'en')；无法识别或属已拆分的节文件则返回 (None, None)。"""
-    m = re.match(r'^第(\d+)章', fn)
-    if m:
-        rest = fn[m.end():]
-        if re.match(r'^_?\d', rest):       # 已拆分的节文件：第N章_M...（新）/ 第N章M...（旧），跳过
-            return None, None
-        return int(m.group(1)), 'zh'
-    m = re.match(r'^(?:Original-([a-z0-9-]+)-)?Chapter(\d+)', fn)
-    if m:
-        rest = fn[m.end():]
-        if re.match(r'^_\d+', rest):       # 已拆分的英文节文件：ChapterN_M.xxx，跳过
-            return None, None
-        return int(m.group(2)), m.group(1) or 'en'
-    return None, None
+    """合并章文件的章号与语种。"""
+    lang, name = edition(fn)
+    m = re.match(r"^(?:第(\d+)章|Chapter(\d+))", name)
+    if not m or section_number(fn):
+        return None, None
+    return int(m[1] or m[2]), "zh" if lang == "cn" else lang
+
+
+def _archive(book_dir, arch, name):
+    """同日多轮回收也保留每一版。独占预留目标名，不能替换已有备份。"""
+    folder = Path(arch)
+    folder.mkdir(parents=True, exist_ok=True)
+    src = Path(book_dir) / name
+    candidate = folder / name
+    i = 0
+    while True:
+        try:
+            candidate.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            i += 1
+            candidate = folder / f"{src.stem}.{i}{src.suffix}"
+    try:
+        os.replace(src, candidate)
+    except BaseException:
+        candidate.unlink(missing_ok=True)
+        raise
 
 
 def sanitize_name(name, maxlen=60):
@@ -125,16 +140,12 @@ def sanitize_name(name, maxlen=60):
     return name
 
 
-def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
-    """拆分单个章节文件。返回生成的文件路径列表（dry_run 时返回空列表但打印计划）。
-
-    force=True 时忽略该文件自身的字符数检查（用于章级「任一语言超标 →
-    两种语言都拆」的配对规则；force=False 时若自身未超阈值则跳过）。
-    """
+def _plan_split(path, threshold, num, lang, force=False):
+    """计算内容及有序文件名，规划阶段不写入。"""
     with open(path, encoding='utf-8') as f:
         text = f.read()
     if not force and len(text) <= threshold:
-        return []
+        return len(text), {}
 
     lines = text.split('\n')
 
@@ -198,8 +209,6 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
         else:
             buckets[current].append(l)
 
-    written = []
-    plan = []
     new_content = {}
     for k in order:
         key, sname = k
@@ -217,13 +226,25 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
         content.extend(buckets[k])
         out = '\n'.join(content).rstrip('\n') + '\n'
         fname = _chapter_prefix(num, lang) + f"{key}_{sname}.md"
-        outpath = os.path.join(os.path.dirname(path), fname)
-        plan.append(fname)
-        if not dry_run:
-            with open(outpath, 'w', encoding='utf-8') as f:
-                f.write(out)
-            written.append(outpath)
         new_content[fname] = out
+    return len(text), new_content
+
+
+def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
+    size, content = _plan_split(path, threshold, num, lang, force)
+    if not content:
+        return []
+    return _write_split(path, num, lang, size, content, dry_run)
+
+
+def _write_split(path, num, lang, size, new_content, dry_run):
+    written = []
+    plan = list(new_content)
+    if not dry_run:
+        for fname, body in new_content.items():
+            outpath = os.path.join(os.path.dirname(path), fname)
+            write_text(outpath, body)
+            written.append(outpath)
 
     # 🔴 同名节旧残档回收：节文件名含标题截断，标题一改（如节名统一轮）就换名，
     # 旧名文件不会被动到 → 同一节留下两份交付物，章级重拼视图里内容/`\tag` 双份，
@@ -232,7 +253,7 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
     # `<book>/_extract/_superseded_split_md/<日期>/`（**移动不删**，可回滚）；
     # 内容不同者一律保留并打印告警——那意味着正文真的分叉了，须人工裁决。
     prefix = _chapter_prefix(num, lang)
-    stems = {prefix + key + '_' for (key, _sn) in order}
+    stems = {prefix + section_number(name) + '_' for name in plan}
     superseded, diverged = [], []
     book_dir = os.path.dirname(path)
     for name in sorted(os.listdir(book_dir)):
@@ -264,23 +285,21 @@ def split_one_file(path, threshold, num, lang, dry_run=False, force=False):
             print(f"     → 移入归档: {name}")
             if not dry_run:
                 os.makedirs(arch, exist_ok=True)
-                os.replace(os.path.join(book_dir, name), os.path.join(arch, name))
+                _archive(book_dir, arch, name)
 
     verb = "将拆分(计划)" if dry_run else "已拆分"
-    print(f"  [{verb}] {os.path.basename(path)} ({len(text)} 字符) -> {len(order)} 个节文件: {', '.join(plan)}")
+    print(f"  [{verb}] {os.path.basename(path)} ({size} 字符) -> {len(plan)} 个节文件: {', '.join(plan)}")
     return written
 
 
-SEC_FILE_RE = re.compile(r'^(?:(?:第(\d+)章)|(?:Chapter(\d+)))_(\d+(?:[.-]\d+)*)_.+\.md$')
-
-
 def section_file_key(fn):
-    """节文件名 -> (lang, 章号, 节号)；非节文件（合并稿/附录/补篇）返回 None。"""
-    m = SEC_FILE_RE.match(fn)
-    if not m:
+    """节文件名 -> (lang, 章号, 节号)。"""
+    lang, name = edition(fn)
+    sec = section_number(name)
+    m = re.match(r"^(?:第(\d+)章|Chapter(\d+))", name)
+    if not name.endswith(".md") or not sec or not m:
         return None
-    lang = 'zh' if m.group(1) is not None else 'en'
-    return (lang, int(m.group(1) or m.group(2)), m.group(3))
+    return ("zh" if lang == "cn" else lang, int(m[1] or m[2]), sec)
 
 
 def _delivery_rank(book_dir, name):
@@ -331,32 +350,21 @@ def reconcile_section_files(book_dir, dry_run=False):
             print(f"     → 同节旧名残档，移入归档: {name}")
             if not dry_run:
                 os.makedirs(arch, exist_ok=True)
-                os.replace(os.path.join(book_dir, name), os.path.join(arch, name))
+                _archive(book_dir, arch, name)
     print(f"[reconcile] 移动 {moved} 个同节残档，保留 {kept_diverged} 个内容分叉。"
           + ("（dry-run 未写入）" if dry_run else f" 归档目录: {arch}"))
     return moved, kept_diverged
 
 
-MERGED_HEAD_RE = re.compile(r'^(第\d+章|Chapter\d+|附录[0-9A-Za-z]*|Appendix[0-9A-Za-z]*'
-                            r'|补篇[0-9A-Za-z]*|Supplement[0-9A-Za-z]*)(?:[_.]|$)')
 TAG_RE = re.compile(r'\\tag\{([^}]*)\}')
 
 
 def merged_file_head(fn):
-    """合并稿文件名 -> (lang, 章前缀)；节文件 / 非章文件返回 None。
-
-    与 verify_chapter.duplicate_merged_deliveries 同源：交付契约是每个
-    (章, 语种) 只有一种形态（一份合并稿 或 一组节文件）。
-    """
-    if not fn.endswith('.md'):
+    key = merged_key(fn)
+    if not key:
         return None
-    if SEC_FILE_RE.match(fn):
-        return None
-    m = MERGED_HEAD_RE.match(fn[:-3])
-    if not m:
-        return None
-    head = m.group(1)
-    return ('zh' if head[:1] in ('第', '附', '补') else 'en', head)
+    lang, head = key
+    return ("zh" if lang == "cn" else lang, head)
 
 
 def _read_md(path):
@@ -401,7 +409,7 @@ def reconcile_merged_files(book_dir, dry_run=False):
             print(f"     → 同章旧名残档（tag 集合为其子集），移入归档: {name}")
             if not dry_run:
                 os.makedirs(arch, exist_ok=True)
-                os.replace(os.path.join(book_dir, name), os.path.join(arch, name))
+                _archive(book_dir, arch, name)
     print(f"[reconcile] 合并稿回收：移动 {moved} 份，分叉保留 {kept} 份。"
           + ("（dry-run 未写入）" if dry_run else f" 归档目录: {arch}"))
     return moved, kept
@@ -435,25 +443,33 @@ def main():
         if num is not None:
             merged.setdefault(num, []).append((lang, os.path.join(book_dir, fn)))
             continue
-        match = re.match(r'^(?:第(\d+)章_?|(?:Original-[a-z0-9-]+-)?Chapter(\d+)_)\d', fn)
+        match = section_file_key(fn)
         if match:
-            sections.add(int(match[1] or match[2]))
+            sections.add(match[1])
 
-    any_split = False
+    jobs = []
     for num, editions in sorted(merged.items()):
         over = any(len(Path(f).read_text(encoding="utf-8")) > args.threshold for _, f in editions)
         if not over and num not in sections:
             continue
         if len({lang for lang, _ in editions}) != len(editions):
             raise SystemExit(f"第 {num} 章同一语言存在多个合并稿，请先 --reconcile")
-        any_split = True
         for lang, filename in editions:
-            written = split_one_file(filename, args.threshold, num, lang, args.dry_run, force=True)
-            if written and not args.dry_run and not args.keep:
-                os.remove(filename)
-                print(f"  [已删除源文件] {os.path.basename(filename)}")
+            size, content = _plan_split(filename, args.threshold, num, lang, force=True)
+            if not content:
+                raise SystemExit(f"无法识别节标题，无法拆分 {filename}，原文件已保留。")
+            if len({os.path.normcase(n) for n in content}) != len(content):
+                raise SystemExit(f"{filename} 节文件名冲突，原文件已保留。")
+            jobs.append((filename, num, lang, size, content))
 
-    if not any_split:
+    for job in jobs:
+        _write_split(*job, dry_run=args.dry_run)
+    if not args.dry_run and not args.keep:
+        for filename, *_ in jobs:
+            os.remove(filename)
+            print(f"  [已删除源文件] {os.path.basename(filename)}")
+
+    if not jobs:
         print("没有超过阈值的章节，无需拆分。")
     elif args.dry_run:
         print("\n(dry-run 完成，未写入任何文件)")

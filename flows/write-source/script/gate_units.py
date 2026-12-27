@@ -770,22 +770,31 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
     if not os.path.exists(mpath):
         return False, ("%s 缺 %s/manifest.json（先跑 split_draft_units / "
                        "init_translate_units）。" % (chapter_label(ch_key), units_sub))
-    with open(mpath, encoding="utf-8") as f:
-        manifest = json.load(f)
-    units = manifest.get("units") or []
-    # 契约 tag 真值（单元级「缺失/编造编号」对账；契约缺失 = 跳过对账）
-    tag_map = {}
-    img_map = {}
-    contract = None
+    try:
+        with open(mpath, encoding="utf-8-sig") as f:
+            manifest = json.load(f)
+        units = manifest.get("units") if isinstance(manifest, dict) else None
+        if not isinstance(units, list) or not units:
+            return False, f"{mpath} 缺少非空 units 列表，拒绝空章。"
+        if any(not isinstance(u, dict) or not u.get("file") or not u.get("type")
+               or "key" not in u or ("merge" in u and not isinstance(u["merge"], bool))
+               for u in units):
+            return False, f"{mpath} 单元记录或 merge 开关无效。"
+    except (OSError, ValueError) as exc:
+        return False, f"无法读取 {mpath}：{exc}"
+    # 旧单元自检允许无契约。已有契约却无法读取时不得跳过图片与条目对账。
+    tag_map, img_map, contract = {}, {}, None
     cpath = chapter_json_path(ext, ch_key)
     if os.path.exists(cpath):
         try:
-            with open(cpath, encoding="utf-8") as f:
+            with open(cpath, encoding="utf-8-sig") as f:
                 contract = json.load(f)
+            if not isinstance(contract, dict) or not isinstance(contract.get("sub_sec", []), list):
+                raise ValueError("章节结构无效")
             tag_map = chapter_tag_map(contract)
             img_map = chapter_image_map(contract)
-        except Exception:
-            tag_map, img_map, contract = {}, {}, None
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            return False, f"结构契约读取失败 {cpath}：{exc}"
     src_map = _unit_source_map(contract) if contract is not None else {}
     # 契约序标真值（单元标签对账：单元里写出的条目/习题编号必须契约有登记）
     ord_keys = chapter_ordinals(contract) if contract is not None else set()

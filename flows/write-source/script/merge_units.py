@@ -18,11 +18,9 @@ agent 绕过门控直接 merge。仅调试可传 ``require_gate=False``（本脚
 同一脚本拼接翻译单元目录，只加 ``--units-dir units-translate``：
     python flows/write-source/script/merge_units.py <extract_dir> <ch> --units-dir units-translate
   * 输出文件名由翻译 manifest 的 ``language`` 决定（cn → ``第N章_*.md``）；
-  * **优先**使用翻译 manifest 的 ``final_md`` 字段（agent 可在其中写定中文标题文件名，
-    如 ``第9章_非线性动力系统的Koopman模型预测控制.md``），其次 ``-o``，最后按契约章名
-    自动生成（契约章名是源语言，自动生成的中文文件名会是英文标题，故推荐填 ``final_md``）；
-  * 🔴 翻译版**不清 CJK**（按 manifest language 自动判定，仅 ``en`` 才清）——
-    ``--no-clean-cjk`` 对翻译目录自动生效。
+  * 单章优先使用 -o，其次使用 manifest.final_md，最后按契约章名自动生成。
+  * 批量使用 --all --units-dir units-translate，第三语言原书会输出中文及英文译稿。
+    各入口先检查目标语种、同构性和输出路径，英文稿按需清理标题中的 CJK。
 
 分隔线状态机（与 render_draft 的 ``_CTX`` 等价，逐字对齐 V-F）：
   * ``section`` 标题之前（非首单元）**总是**加 ``---``（等价原「每节末 ``---``」）；
@@ -53,7 +51,7 @@ Basic Concepts``）与印面本就纯编号的节题（``### §7.1.1``）不受�
     python flows/write-source/script/merge_units.py <extract_dir> <ch> [-o <out_md>]
            [--units-dir <sub>] [--no-clean-cjk]
     # <sub>：units（源语言，默认）| units-translate（翻译版）
-    # 输出文件名优先级：manifest.final_md > -o > 按 language + 契约章名自动生成
+    # 输出文件名优先级：-o > manifest.final_md > 按 language + 契约章名自动生成
 输出
 ----
     <book_dir>/ChapterN_<name>.md   （英文书源版）
@@ -85,6 +83,8 @@ from data.book_structure.book_structure import (chapter_json_path, chapter_label
 import render_draft as _rd
 import split_draft_units as _split
 import gate_units as _gate
+from lib.extraction_state import write_text
+from lib.translation_targets import language as normalize_language, targets, units_for
 from verify.script.struct_labels import (
     insert_item_separators as _insert_item_seps,
     insert_prose_separators as _insert_prose_seps)
@@ -261,7 +261,7 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
                 "[merge_units] 🔴 强制门控未通过（%s / %s），拒绝拼接：\n%s\n"
                 "须先把全部单元按 writing-rules 改好 / 译好（首行 DONE + 质量校验通过）、"
                 "重跑 gate_units 通过后再 merge。" % (chapter_label(ch_key), units_sub, gdet))
-    with open(mpath, encoding="utf-8") as f:
+    with open(mpath, encoding="utf-8-sig") as f:
         manifest = json.load(f)
     language = manifest.get("language") or "cn"
 
@@ -359,48 +359,74 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
     return lines, owners
 
 
-def merge_chapter(ext, ch_key, out_md=None, clean_cjk=None, require_gate=True,
-                  units_sub="units"):
-    """拼接单章；返回最终 md 路径。
-
-    ``units_sub``：``units``（源语言，默认）| ``units-translate``（翻译版，
-    2026-09-03 起翻译并入本流程，与源版共用同一拼接器）。
-    ``clean_cjk``：``None`` = **按 manifest language 自动判定**（仅 ``en`` 清 CJK，
-    故翻译版 cn 自动不清）；True / False 显式覆盖（兼容旧行为）。
-
-    🔴 **强制门控（死规则）**：默认 ``require_gate=True``——拼接前先跑
-    ``gate_units.gate_chapter``，任一单元未改好（首行非 DONE / 质量校验未过 /
-    缺失）即**直接抛错拒绝拼接**，防止 agent 绕过门控直接 merge。仅调试场景
-    可传 ``require_gate=False`` 跳过。
-    """
+def _output_for(ext, ch_key, units_sub, out_md=None):
+    """解析正式成稿路径，禁止用缺失或矛盾的语种推断文件名。"""
     out_dir = os.path.join(ext, _ac.OUT_DIR_NAME, units_sub, unit_dir_name(ch_key))
     mpath = os.path.join(out_dir, "manifest.json")
     if not os.path.exists(mpath):
         raise SystemExit("[merge_units] %s 缺 %s/manifest.json（先 "
                          "split_draft_units / init_translate_units 初始化清单）。" % (chapter_label(ch_key), units_sub))
-    with open(mpath, encoding="utf-8") as f:
+    with open(mpath, encoding="utf-8-sig") as f:
         manifest = json.load(f)
-    language = manifest.get("language") or "cn"
+    language = normalize_language(manifest.get("language"))
+    if units_sub != "units" and (language not in ("en", "cn") or units_for(language) != units_sub):
+        raise ValueError(f"{mpath} 与译稿语种 {language} 不匹配")
     book_dir = os.path.dirname(os.path.abspath(ext.rstrip("/\\")))
-    # 输出文件名优先级：manifest.final_md > -o > 按 language + 契约章名自动生成
+    # 输出文件名优先级：-o > manifest.final_md > 按 language + 契约章名自动生成
     if not out_md:
         want = (manifest.get("final_md") or "").strip()
         if want:
             out_md = want if os.path.isabs(want) else os.path.join(book_dir, want)
     if not out_md:
         try:
-            with open(chapter_json_path(ext, ch_key), encoding="utf-8") as f:
+            with open(chapter_json_path(ext, ch_key), encoding="utf-8-sig") as f:
                 chapter_name = (json.load(f).get("name") or "")
         except Exception:
             chapter_name = ""
         out_md = os.path.join(book_dir, _final_md_name(ch_key, language, chapter_name,
                                                        _map_name_en(ext, ch_key)))
 
+    return os.fspath(out_md), language
+
+
+def _prepare_chapter(ext, ch_key, units_sub, clean_cjk, out_md=None, require_gate=True):
+    """生成待写入内容。单章、批量及指定译语的正式输出都经过此入口。"""
+    out_md, lang = _output_for(ext, ch_key, units_sub, out_md)
+    if units_sub != "units":
+        from check_translate_parity import check_chapter_parity
+        ok, problems = check_chapter_parity(ext, ch_key, target=lang)
+        if not ok:
+            raise SystemExit("；".join(problems[:5]))
+    # 单章调用也不得覆盖本章的另一语种，包括自定义 final_md。
+    dest = Path(out_md).resolve()
+    for side in ("units", "units-translate", "units-translate-en"):
+        folder = Path(ext) / _ac.OUT_DIR_NAME / side / unit_dir_name(ch_key)
+        if side == units_sub or not (folder / "manifest.json").is_file():
+            continue
+        other, _ = _output_for(ext, ch_key, side)
+        if dest == Path(other).resolve():
+            raise ValueError(f"{units_sub} 与 {side} 的输出路径冲突：{out_md}")
     lines, _owners = _assemble(ext, ch_key, units_sub, clean_cjk, require_gate)
-    with open(out_md, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).rstrip() + "\n")
+    body = "\n".join(lines).rstrip()
+    if not body.strip():
+        raise SystemExit(f"{chapter_label(ch_key)} / {units_sub} 拼接正文为空，拒绝覆盖 {out_md}")
+    return out_md, body + "\n"
+
+
+def _publish(ch_key, units_sub, out_md, body):
+    write_text(out_md, body)
     print("[merge_units] %s (%s) -> %s" % (chapter_label(ch_key), units_sub, out_md))
     return out_md
+
+
+def merge_chapter(ext, ch_key, out_md=None, clean_cjk=None, require_gate=True,
+                  units_sub="units"):
+    """校验并原子替换一份正式成稿。定位、预览使用 merge_chapter_map。"""
+    try:
+        output = _prepare_chapter(ext, ch_key, units_sub, clean_cjk, out_md, require_gate)
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"[merge_units] {err}") from err
+    return _publish(ch_key, units_sub, *output)
 
 
 def merge_chapter_map(ext, ch_key, units_sub="units", require_gate=False, tmp_dir=None):
@@ -451,15 +477,9 @@ def main():
     except Exception:
         pass
     if merge_all:
-        # 🔴 全章批量拼接（flow_runner 的 merge_source / merge_translation 步模板）：
-        # ``--all`` 只拼**所选的这一个** units 组（``--units-dir``，默认 ``units``）；
-        # 英文书要出源 + 译两版，必须按账本两步各调一次（merge_source 用默认组，
-        # merge_translation 用 ``--units-dir units-translate``，见 RUN_COMMANDS）。
-        # 翻译组（units-translate）对缺 manifest 的章自动跳过（中文源书 / 未派生章）。
+        # 先校验整批内容和路径；任一章失败时，不写入本批任何正式成稿。
         from data.book_structure.book_structure import list_chapter_keys
-        fails, done, skipped = [], 0, 0
-        from lib.translation_targets import targets, units_for
-        from check_translate_parity import check_chapter_parity
+        fails, plan, skipped = [], {}, 0
         keys = list_chapter_keys(ext)
         if not keys:
             print("[merge_units] 缺分章契约")
@@ -474,19 +494,21 @@ def main():
                     if not sides:
                         skipped += 1
                         continue
-                    ok, problems = check_chapter_parity(ext, k)
-                    if not ok:
-                        raise SystemExit("；".join(problems[:5]))
                 for side in sides:
-                    merge_chapter(ext, k, out_md=None, clean_cjk=clean_cjk, units_sub=side)
-                    done += 1
+                    path, body = _prepare_chapter(ext, k, side, clean_cjk)
+                    dest = Path(path).resolve()
+                    if dest in plan:
+                        raise ValueError(f"与 {plan[dest][0]} 章输出路径冲突：{path}")
+                    plan[dest] = (k, side, path, body)
             except (SystemExit, OSError, ValueError) as e:
                 print("[merge_units] %s 拼接失败: %s" % (chapter_label(k), e))
                 fails.append(k)
         if fails:
             print("[merge_units] 🔴 %d 章拼接失败: %s（须修复单元后重跑）" % (len(fails), fails))
             return 1
-        print("[merge_units] --all 完成: %d 章拼接, %d 章跳过（无翻译单元）" % (done, skipped))
+        for output in plan.values():
+            _publish(*output)
+        print("[merge_units] --all 完成: %d 份拼接, %d 章跳过（无翻译单元）" % (len(plan), skipped))
         return 0
     ch = argv[1].strip()
     m_ch = re.match(r"^(?:ch|appendix)(.+)$", ch, re.I)
@@ -496,7 +518,10 @@ def main():
     ch = norm_chapter_key(ch)      # "3" → int 3，"A" → "A"（unit_dir_name 契约键型）
     out_md = None
     if len(argv) > 2 and argv[2] == "-o":
-        out_md = argv[3] if len(argv) > 3 else None
+        if len(argv) != 4:
+            print("[merge_units] -o 需要一个输出路径。")
+            return 2
+        out_md = argv[3]
     merge_chapter(ext, ch, out_md=out_md, clean_cjk=clean_cjk, units_sub=units_sub)
     return 0
 

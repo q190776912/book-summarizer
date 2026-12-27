@@ -57,6 +57,7 @@ Q 层（``verify_config.json`` 的 ``formula.known_book``，其定义正是「�
 import re
 
 from lib.numbering import _FORMULA_SEP, formula_num_core
+from data.page_json.page_json import PageJson
 
 __all__ = ["collect_contract_tags", "tag_attestation_problems",
            "unattested_tags", "strip_unattested", "dir_page_loader",
@@ -1354,7 +1355,7 @@ def page_geom_loader(*dirs):
                     d_ = {}
                 rows = []
                 for b in (d_.get("text") or []):
-                    poly = b.get("poly") or []
+                    poly = PageJson.flat_poly(b.get("poly"))
                     if len(poly) < 4:
                         continue
                     rows.append((_flat(b.get("text")).strip(),

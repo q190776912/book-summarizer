@@ -51,6 +51,20 @@ class PageJson:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False)
 
+    @staticmethod
+    def flat_poly(poly):
+        """Read OCR coordinates in either flat or point-pair form without mutating raw data."""
+        if not isinstance(poly, (list, tuple)) or not poly:
+            return []
+        if isinstance(poly[0], (list, tuple)):
+            if not all(isinstance(pt, (list, tuple)) and len(pt) == 2 for pt in poly):
+                return []
+            poly = [value for pt in poly for value in pt]
+        try:
+            return [float(value) for value in poly]
+        except (TypeError, ValueError):
+            return []
+
     # ---- the fields the pipeline actually reads ----
     @property
     def text_blocks(self) -> List[Dict[str, Any]]:

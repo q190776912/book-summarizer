@@ -53,6 +53,19 @@ def _dispatch_items(ctx):
         # 旧书未生成 JSON：不保留兼容性代码。verify 前应先对本书跑 build_structure；
         # 此处给空列表，由 B 层如实报「缺失项」提示该书尚未生成契约。
         items = []
+    # 已建契约包含常规章级补漏。仅合并显式 --manual 的临时修订，不回写契约。
+    loader = getattr(ctx, "loader", None)
+    if getattr(loader, "runtime_manual", None):
+        index = {str(row["key"]): i for i, row in enumerate(items)}
+        for row in loader.manual_for_span(ctx.ch, ctx.start, ctx.end):
+            key = str(row["key"])
+            item = dict(key=key, page=row.get("page", ctx.start), label=row.get("label") or "uncat",
+                        text=row.get("text") or key, agent_recovered=True)
+            if key in index:
+                items[index[key]] = item
+            else:
+                index[key] = len(items)
+                items.append(item)
     return items
 
 

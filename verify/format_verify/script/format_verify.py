@@ -93,28 +93,22 @@ def check_katex(md_file):
     # MathJax（Obsidian/Typora）报错。纯行形态扫描，并入本层错误集，
     # 使 `verify --all` 自动覆盖这一 KaTeX 校验看不见的盲区。
     try:
-        from check_mathjax import scan_file as _mj_scan, format_problems as _mj_fmt
-        mj = _mj_scan(md_file)
+        from check_mathjax import (read_source, scan_text, format_problems,
+                                   scan_control_chars, format_control_chars)
+        source = read_source(md_file)
+        mj = scan_text(source)
         if mj:
             has_errors = True
-            lines.extend(_mj_fmt(md_file, mj))
+            lines.extend(format_problems(md_file, mj))
+        # KaTeX 可能把误转义的 \tau、\rho 等静默渲染为普通字母。
+        ctrl = scan_control_chars(source)
+        if ctrl:
+            has_errors = True
+            lines.extend(format_control_chars(md_file, ctrl))
     except Exception as _mj_exc:
         # fail-closed：检测脚本自身失败也不能静默放过
         has_errors = True
         lines.append('[mathjax] checker error: %r' % (_mj_exc,))
-    # 公式内字面控制字符（TAB 等）：KaTeX 会把 `\tau` 被误转义后的 `<TAB>au`
-    # 当普通文本渲染且不报错，纯行形态扫描补这一盲区（2026-12-27 全库实测 4 处）。
-    try:
-        from check_mathjax import (scan_control_chars as _ctrl_scan,
-                                   format_control_chars as _ctrl_fmt)
-        with open(md_file, encoding='utf-8-sig', errors='replace') as _cf:
-            _ctrl = _ctrl_scan(_cf.read())
-        if _ctrl:
-            has_errors = True
-            lines.extend(_ctrl_fmt(md_file, _ctrl))
-    except Exception as _ctrl_exc:
-        has_errors = True
-        lines.append('[math-ctrl] checker error: %r' % (_ctrl_exc,))
     return has_errors, lines
 
 

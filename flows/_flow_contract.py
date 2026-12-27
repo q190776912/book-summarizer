@@ -889,7 +889,8 @@ class physical_evidence:
                 problems.append("缺失单元文件 %s（%s %s）" % (u["file"], u["type"], u["key"]))
                 continue
             try:
-                raw = open(up, encoding="utf-8").read()
+                with open(up, encoding="utf-8", newline="") as f:
+                    raw = f.read().replace("\r\n", "\n")
             except Exception:
                 problems.append("单元 %s 读取失败" % u["file"])
                 continue
@@ -901,9 +902,8 @@ class physical_evidence:
                 problems.append("单元 %s（%s %s）仍未处理（标记仍 DRAFT）" % (
                     u["file"], u["type"], u["key"]))
                 continue
-            # item / desc / exercise 必须「写对」——单元级质量校验通过（判断
-            # 标准是"写对"而非"重写"，非内容指纹比对）；章节标题只确认 DONE
-            if u["type"] in ("item", "desc", "exercise"):
+            # 与 gate_units 一致，章节标题也要通过公式控制字符等通用检查。
+            if u["type"] in ("item", "desc", "exercise", "chapter", "section"):
                 body = raw[m.end():].lstrip("\r\n").rstrip("\n")
                 try:
                     import check_unit_quality as _quality

@@ -44,33 +44,45 @@ function render(formula, display, line) {
 }
 
 function checkInline(str, lineNo) {
-  let j = 0;
-  while (j < str.length) {
-    if (str[j] === '\\' && str[j + 1] === '$') { j += 2; continue; }
-    if (str[j] === '$') {
-      if (str[j + 1] === '$') { j += 2; continue; } // block delimiter, skip
-      let k = str.indexOf('$', j + 1);
-      while (k !== -1 && str[k - 1] === '\\') { k = str.indexOf('$', k + 1); }
-      if (k === -1) {
-        const head = str.slice(j + 1).length > 60 ? str.slice(j + 1, j + 61) + '…' : str.slice(j + 1);
-        errors.push(`line ${lineNo + 1}: inline $ : UNPAIRED $ (no closing delimiter) :: [${head}]`);
-        break;
-      }
-      render(str.slice(j + 1, k), false, lineNo + 1);
-      j = k + 1;
-    } else j++;
+  // Same escape and code-span rules as check_mathjax.iter_math_fragments.
+  const tokens = /\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\$/g;
+  let start = -1;
+  let match;
+  while ((match = tokens.exec(str)) !== null) {
+    if (match[0] !== '$') continue;
+    if (start !== -1) {
+      render(str.slice(start, match.index), false, lineNo + 1);
+      start = -1;
+    } else if (str[tokens.lastIndex] === '$') {
+      tokens.lastIndex++;
+    } else {
+      start = tokens.lastIndex;
+    }
+  }
+  if (start !== -1) {
+    const head = str.slice(start, start + 60) + (str.length - start > 60 ? '…' : '');
+    errors.push(`line ${lineNo + 1}: inline $ : UNPAIRED $ (no closing delimiter) :: [${head}]`);
   }
 }
 
 let mode = 'text';
+let fence = null;
 let buf = [];
 let startLine = -1;
 
 for (let idx = 0; idx < lines.length; idx++) {
   const raw = lines[idx];
   const s = raw.replace(/^(?:>\s*)+/, '');     // strip all blockquote levels for boundary detection
-  const hasBq = raw.trimStart().startsWith('>');
   if (mode === 'text') {
+    const marker = s.trim().match(/^(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = null;
+      continue;
+    }
+    if (marker && (marker[1][0] !== '`' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      continue;
+    }
     if (s.trim() === '$$') {
       mode = 'block'; buf = []; startLine = idx + 1;
     } else if (s.trim().startsWith('$$') && s.trim().endsWith('$$') && s.trim().length > 4) {

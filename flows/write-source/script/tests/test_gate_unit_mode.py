@@ -39,6 +39,7 @@ import lib.boot as _boot
 _boot.setup()
 
 import gate_units  # noqa: E402
+from flows._flow_contract import physical_evidence  # noqa: E402
 from verbose_gates import VERBOSE_OVERLAP_MIN, VERBOSE_PARA_CHARS  # noqa: E402
 
 # 原书散文 = 照抄闸的源语言真值（写进 page_001.json）。必须长过散文闸的
@@ -132,6 +133,50 @@ class Base(unittest.TestCase):
 
 
 class AssemblyEquivalence(Base):
+    def test_heading_formula_checked_before_merge(self):
+        u = self.manifest["units"][0]
+        for kind in ("chapter", "section"):
+            u["type"] = kind
+            with open(os.path.join(self.units_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(self.manifest, f)
+            marker = _marker("DONE", u["id"], u["key"], u["name"]).replace("type=desc", "type=" + kind)
+            self._write(u["file"], marker, "# First return $\tau$")
+            ok, detail = self.gate(only=u["file"])
+            self.assertFalse(ok, detail)
+            self.assertIn("U+0009", detail)
+            ok, messages = physical_evidence._units_gate_ok(self.units_dir, {"units": [u]})
+            self.assertFalse(ok)
+            self.assertIn("U+0009", str(messages))
+            self._write(u["file"], marker, r"# First return $\tau$")
+            ok, detail = self.gate(only=u["file"])
+            self.assertTrue(ok, detail)
+            self._write(u["file"], marker, r"# First return $\badCommandHere$")
+            ok, detail = self.gate(only=u["file"])
+            self.assertFalse(ok, detail)
+            self.assertIn("公式渲染失败", detail)
+
+    def test_literal_cr_in_formula_survives_unit_read(self):
+        u = self.manifest["units"][0]
+        marker = _marker("DONE", u["id"], u["key"], u["name"])
+        for rho, valid in [(r"\rho", True), ("\rho", False)]:
+            with open(os.path.join(self.units_dir, u["file"]), "w", newline="", encoding="utf-8") as f:
+                f.write(marker + "\r\nAssume\r\n\r\n$$\r\nx=" + rho + "(y)\r\n$$\r\n")
+            ok, detail = self.gate(only=u["file"])
+            self.assertEqual(valid, ok, detail)
+            if not valid:
+                self.assertIn("U+000D", detail)
+                ok, messages = physical_evidence._units_gate_ok(self.units_dir, {"units": [u]})
+                self.assertFalse(ok)
+                self.assertIn("U+000D", str(messages))
+
+    def test_dollars_inside_code_do_not_unpair_real_math(self):
+        u = self.manifest["units"][0]
+        marker = _marker("DONE", u["id"], u["key"], u["name"])
+        for body in ("The literal `$50` and $x_i$.", "```sh\nprintf '$5'\n```\n\nTake $x_i$."):
+            self._write(u["file"], marker, body)
+            ok, detail = self.gate(only=u["file"])
+            self.assertTrue(ok, detail)
+
     def test_chapter_gate_and_unit_mode_agree_on_verbatim(self):
         ok_all, det_all = self.gate()
         self.assertFalse(ok_all, det_all)

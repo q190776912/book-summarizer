@@ -485,11 +485,11 @@ def _marker_leak_reason(path):
     return ""
 
 
-def _read_unit(path):
+def _read_unit(path, *, preserve_cr=False):
     """读单元文件，返回 (mark, id, type, key, body, body_hash)；解析失败返回 (None, ...)。"""
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
+        with open(path, encoding="utf-8", newline="") as f:
+            raw = f.read().replace("\r\n", "\n")
     except Exception:
         return None, None, None, None, "", ""
     m = _OUT_RE.match(raw)
@@ -498,7 +498,9 @@ def _read_unit(path):
     mark, uid, utype, key, name = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
     rest = raw[m.end():]
     body = rest.lstrip("\r\n")
-    return mark, uid, utype, key, body, _hash_text(body.rstrip("\n"))
+    # 质量检查要看到单独的 CR。保留其他调用方和源文哈希既有的换行归一化规则。
+    normalized = body.replace("\r", "\n")
+    return mark, uid, utype, key, body if preserve_cr else normalized, _hash_text(normalized.rstrip("\n"))
 
 
 def _unit_body_reader(out_dir):
@@ -601,7 +603,7 @@ def _page_label_loader(ext, contract=None, ch_key=None):
 
 
 def _render_check_chapter(ext, out_dir, units):
-    """按章批量真实 KaTeX 渲染：把全部 item/desc/exercise 单元正文拼进一个
+    """按章批量真实 KaTeX 渲染：把内容单元和含公式的标题单元拼进一个
     临时 md（每个单元前有 ``<!-- gate-render unit: <file> -->`` 边界标记），
     调 ``katex_render.run_render_check``（katex_validate.js，每个公式真渲染），
     把 ``line N`` 错误映射回所属单元。返回问题列表（fail-closed：渲染执行失败
@@ -610,7 +612,7 @@ def _render_check_chapter(ext, out_dir, units):
     starts = []  # (正文首行行号, unit)
     line_no = 1  # 1-based；指向下一单元的 marker 行
     for u in units:
-        if u["type"] not in ("item", "desc", "exercise"):
+        if u["type"] not in ("item", "desc", "exercise", "chapter", "section"):
             continue
         up = os.path.join(out_dir, u["file"])
         if not os.path.exists(up):
@@ -618,6 +620,8 @@ def _render_check_chapter(ext, out_dir, units):
         mark, _uid, _ut, _k, body, _bh = _read_unit(up)
         if mark != "DONE":
             continue  # 标记问题已在主循环记过，渲染只看 DONE 单元
+        if u["type"] in ("chapter", "section") and "$" not in body:
+            continue
         marker = "<!-- gate-render unit: %s -->" % u["file"]
         nlines = len(body.rstrip("\n").splitlines())
         parts.append(marker + "\n" + body.rstrip("\n"))
@@ -836,7 +840,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
             problems.append("缺失单元文件 %s（%s %s）" % (u["file"], u["type"], u["key"]))
             continue
         present_files.add(u["file"])
-        mark, uid, utype, key, body, bh = _read_unit(up)
+        mark, uid, utype, key, body, bh = _read_unit(up, preserve_cr=True)
         if units_sub != "units" and "src_hash" in u:
             source = os.path.join(ext, _ac.OUT_DIR_NAME, "units", unit_dir_name(ch_key), u["file"])
             if not u["src_hash"] or _read_unit(source)[-1] != u["src_hash"]:
@@ -912,13 +916,14 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
             exp_content = None
         observed_imgs.update(
             _bn(m) for m in re.findall(r'<img[^>]+src="([^"]+)"', body))
-        if utype in ("item", "desc", "exercise"):
+        content_unit = utype in ("item", "desc", "exercise")
+        if content_unit or utype in ("chapter", "section"):
             # 🔴 译单元结构继承真值：配对**源单元**正文（同名文件在 units/ 侧）。
             # check_unit_quality 用它做「顶层粗体标签族集合一致 → 必包闸放行」，
             # 解中文无复数形态（源 `**Examples.**`/`**Notes.**` 顶层合法、译文
             # `**例。**`/`**注.**` 却被逼改结构）的「源过/译不过」缺口。
             _src_body = None
-            if units_sub != "units":
+            if content_unit and units_sub != "units":
                 _src_body = _quality.paired_source_body(out_dir, u["file"])
             try:
                 ok_q, qproblems = _quality.check_body(
@@ -953,7 +958,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
             # 第 23 项：单元行首标签的编号须在契约登记（契约漏抽的跨节习题在此拦，
             # 不等步骤 8 verify 的 P 层——P 层只认裸编号，标签式形态会漏）
             try:
-                _lp = _quality.label_key_problems(body, ord_keys, str(ch_key))
+                _lp = _quality.label_key_problems(body, ord_keys, str(ch_key)) if content_unit else []
                 if _lp:
                     ok_q = False
                     qproblems = list(qproblems) + _lp
@@ -965,7 +970,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
                     u["file"], u["type"], u["key"], "；".join(qproblems[:4])))
             # 🔴 译文语言残留闸（仅 units-translate；2026-09-24 real-analysis
             # ch21/22 教训：标签译了、证明散文仍整段英文的半截翻译，哈希对账抓不住）
-            if units_sub != "units" and manifest.get("language") != "en":
+            if content_unit and units_sub != "units" and manifest.get("language") != "en":
                 lang_probs = _quality.english_residues(body)
                 if lang_probs:
                     problems.append("单元 %s（%s %s）翻译语言残留：%s" % (

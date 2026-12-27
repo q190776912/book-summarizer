@@ -92,6 +92,7 @@ from katex_heuristics import (
     _fence_looks_like_math,
 )
 from katex_render import run_render_check
+from check_mathjax import count_inline_dollars
 
 
 def check_display_math_closure(lines):
@@ -152,7 +153,6 @@ def process_file(path, fix):
     fixable_nested = []  # line indices for nested blockquote display math (> > $$)
     in_math = False
     in_bq_math = False
-    inline_dollar_count = 0
 
     # --- Pass 0: detect escaped display math \$\$ (renders as literal $$, not KaTeX) ---
     for i, line in enumerate(lines):
@@ -276,13 +276,11 @@ def process_file(path, fix):
         if in_math or in_bq_math:
             continue
 
-        stripped = re.sub(r'\\\$', '', line)
-        inline_dollar_count += stripped.count('$')
-
         for pat, msg in BAD_MACRO_PATTERNS:
             if re.search(pat, line):
                 errors.append(f'line {i + 1}: unsupported KaTeX macro — {msg}')
 
+    inline_dollar_count = count_inline_dollars(''.join(lines))
     if inline_dollar_count % 2 != 0:
         errors.append(f'inline $ count is odd ({inline_dollar_count}) — an unpaired $ breaks all following math')
 

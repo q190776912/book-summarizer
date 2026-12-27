@@ -18,6 +18,7 @@ import os, sys
 
 import re
 import html
+from check_mathjax import mask_inline_literals
 
 BAD_MACRO_PATTERNS = [
     (r'\\bigl\(\s*\\(sup|inf)\s*\\\{', r'\bigl(\sup\{ / \bigl(\inf\{ — KaTeX 不支持，改用 \sup\{ 或 \bigl(\sup_{…}'),
@@ -62,6 +63,7 @@ def _strip_math_and_code(line, in_fence, in_display):
         return '', (not in_fence), in_display
     if in_fence:
         return '', in_fence, in_display
+    line = mask_inline_literals(line)
     # --- Normalise LaTeX \(...\) / \[...\] math delimiters (valid math mode) ---
     # These ARE math and must not be scanned for "naked commands" / raw arrows.
     # Single-line \[...\] is stripped directly. Remaining standalone \[ / \]
@@ -82,10 +84,9 @@ def _strip_math_and_code(line, in_fence, in_display):
     # Also protect single-line $$...$$ display math from inline-$ stripping
     # Pattern: $$...$$ on the same line (not standalone)
     line = re.sub(r'\$\$[^$]+\$\$', lambda m: '\x00D\x00' + m.group()[2:-2] + '\x00D\x00', line)
-    # Strip inline $...$ and `...` FIRST so the subsequent display-math
+    # Strip inline $...$ first so the subsequent display-math
     # detection only sees genuine `$$` delimiters (not adjacent-inline `$$`).
     line = re.sub(r'\$[^$]*\$', ' ', line)
-    line = re.sub(r'`[^`]*`', ' ', line)
     # Restore protected display delimiters.
     # \x00D\x00 is a 3-char marker: NUL + 'D' + NUL
     line = line.replace('\x00D\x00', '$$')

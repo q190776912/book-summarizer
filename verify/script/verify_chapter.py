@@ -283,8 +283,9 @@ def _merge_section_files(section_files):
     merged_lines = []
     title_seen = False
     for i, fp in enumerate(section_files):
-        with open(fp, encoding='utf-8-sig') as f:
-            lines = f.read().split('\n')
+        # 重拼不能先把公式里的孤立 CR 转成换行，否则终检会漏掉损坏的 \rho。
+        with open(fp, encoding='utf-8-sig', newline='') as f:
+            lines = f.read().replace('\r\n', '\n').split('\n')
         for j, line in enumerate(lines):
             if j == 0 and line.startswith('# ') and not title_seen:
                 merged_lines.append(line)

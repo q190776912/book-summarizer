@@ -142,8 +142,9 @@ def sanitize_name(name, maxlen=60):
 
 def _plan_split(path, threshold, num, lang, force=False):
     """计算内容及有序文件名，规划阶段不写入。"""
-    with open(path, encoding='utf-8') as f:
-        text = f.read()
+    # 与按节重拼的校验视图一致，保留单独 CR 供公式检查定位。
+    with open(path, encoding='utf-8', newline='') as f:
+        text = f.read().replace('\r\n', '\n')
     if not force and len(text) <= threshold:
         return len(text), {}
 

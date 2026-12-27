@@ -438,26 +438,6 @@ def _prose_text(line_list):
     return "\n".join(out)
 
 
-def _count_inline_dollars(line_list):
-    """计算数学模式外的 `$` 总数，奇数 = 未配对。"""
-    in_display = False
-    count = 0
-    for ln in line_list:
-        s = ln.strip()
-        if s == "$$" or (s.startswith("$$") and not s.endswith("$$")):
-            in_display = not in_display
-            continue
-        if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
-            continue
-        if in_display:
-            continue
-        # 剥掉转义的 \$
-        content = re.sub(r"\\\$", "", ln)
-        # 按 $ 分段，统计 $ 数量 = 段数 - 1
-        count += content.count("$")
-    return count
-
-
 # ── F 层围栏形态（移植 check_katex.py Pass 1 的单元化轻量版）──────────────
 # katex_validate.js 的状态机**显式支持单行 `$$...$$` 块**（渲染 OK 不报错），
 # check_display_math_closure 只查 EOF 闭合——两者都看不见「一对 $$ 挤在一行」
@@ -1455,6 +1435,27 @@ def exercise_run_gap_problems(utype, body):
     return problems
 
 
+def _control_char_problems(body):
+    r"""第 18 项。正文允许 TAB 与换行，公式内还要拦截误转义的 \tau 和 \rho。"""
+    problems = []
+    ctrl = sorted({ord(c) for c in body if ord(c) < 32 and c not in "\t\n\r"})
+    if ctrl:
+        problems.append(
+            "正文含控制字符 %s——通常是 `\\alpha`/`\\beta` 等反斜杠命令被写成转义序列"
+            "（\\a→U+0007、\\b→U+0008）后**丢了字母**，须回契约/书页原文重写该处 KaTeX"
+            % " ".join("U+%04X" % c for c in ctrl))
+    if "\t" in body or "\r" in body:
+        from check_mathjax import scan_control_chars
+        # 其余 C0 已在正文检查中报告。只取实际命中的公式片段，避免跨段误报。
+        for ln, expr in scan_control_chars(body):
+            codes = [label for ch, label in (("\t", "TAB（U+0009）"), ("\r", "CR（U+000D）"))
+                     if ch in expr]
+            if codes:
+                problems.append("正文第 %d 行公式内含控制字符%s，请核对 \\tau、\\rho 等命令的反斜杠。"
+                                % (ln, "、".join(codes)))
+    return problems
+
+
 def check_body(utype, name, body, expected_tags=None, allow_extra=None,
                expected_images=None, content_blocks=None, source_text=None,
                key=None, ext_dir=None, ch=None, source_language=None,
@@ -1502,13 +1503,13 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
         lines.pop(0)
     body_clean = "".join(lines)
 
+    all_problems = _control_char_problems(body_clean)
     if utype not in ("item", "desc", "exercise"):
-        # 标头类单元（section / chapter）正文本就极少，但两条**纯形态**签名对它同样
-        # 成立（占位符、空展示块都可能出现在节末散文里），故照常扫；其余判据不跑。
-        _p = placeholder_problems(body_clean) + empty_display_problems(body_clean)
-        return (len(_p) == 0, _p)
+        # 标题也可能含损坏的公式、占位符或空展示块。
+        all_problems.extend(placeholder_problems(body_clean))
+        all_problems.extend(empty_display_problems(body_clean))
+        return (not all_problems, all_problems)
 
-    all_problems = []
     line_list = body_clean.splitlines()
 
     # ── F 层：按 verify 校验顺序 ──────────────────────────────────────
@@ -1537,7 +1538,8 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
             all_problems.extend(e.strip() for e in errs)
 
         # F5) $ 奇偶配对（奇数 = 未闭合，破坏后续所有公式）
-        dollar_count = _count_inline_dollars(line_list)
+        from check_mathjax import count_inline_dollars
+        dollar_count = count_inline_dollars(body_clean)
         if dollar_count % 2 != 0:
             all_problems.append(f"inline $ 数量为奇数（{dollar_count}）——存在未配对的 $，破坏后续所有公式")
 
@@ -1763,29 +1765,6 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
     #     式粘连逃过全部既有检测流入合并 md；纯行形态判据，exercise 单元同样执行）
     all_problems.extend(math_glue_problems(body_clean))
 
-    # 18) 控制字符闸（Kreyszig ch9 9.1-2 2026-09-26：写手代理经 shell/python 内嵌
-    #     字符串写正文时，`$\\alpha$`/`$\\beta$` 里的 `\a`/`\b` 被转义吞成 BEL(0x07)
-    #     /BS(0x08)，单元里留下 `($lpha$)` 这种**丢字**内容。它在数学模式内，F1-F6
-    #     启发式（只看散文视图）与契约 tag 对账都看不见，只有真实 KaTeX 渲染报
-    #     「Unexpected character」，报错信息还把控制字符本身吞进转义提示里，难定位。
-    #     C0 控制字符（除 \t\n\r）在单元正文里**绝无合法用途**，故一律拦。）
-    ctrl = sorted({ord(c) for c in body_clean if ord(c) < 32 and c not in "\t\n\r"})
-    if ctrl:
-        all_problems.append(
-            "正文含控制字符 %s——通常是 `\\alpha`/`\\beta` 等反斜杠命令被写成转义序列"
-            "（\\a→U+0007、\\b→U+0008）后**丢了字母**，须回契约/书页原文重写该处 KaTeX"
-            % " ".join("U+%04X" % c for c in ctrl))
-
-    # 18b) 公式内字面 TAB（2026-12-27 全库实测 4 处：`\tau`/`\to`/`\theta` 的
-    #     反斜杠被误当转义序列吞成 U+0009，KaTeX 静默把 `<TAB>au` 渲染为 "au"，
-    #     F 层与闸 18 全绿却仍损坏交付）。正文 TAB 仍按 18) 豁免，只判公式内部。
-    from check_mathjax import scan_control_chars as _math_ctrl_scan
-    # 只判 U+0009：其余 C0 控制字符已由 18) 独占，避免双报。
-    _math_ctrl = [row for row in _math_ctrl_scan(body_clean) if '\t' in row[1]]
-    if _math_ctrl:
-        all_problems.append(
-            "公式内含控制字符字面 TAB（U+0009）——`\\tau`/`\\to`/`\\theta` 等命令的反斜杠被误转义，"
-            "KaTeX 静默渲染为普通文本，须写回字面反斜杠命令")
 
     # 19) P 层「顶层散文照抄」闸（单元级）：Tier 2 内容不得整段搬自原书。
     #     此前该判据**只在步骤 7/8 的合并 md 上跑**，单元门控看不见 → 写手代理

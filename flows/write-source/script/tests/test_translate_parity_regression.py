@@ -25,6 +25,8 @@ LABEL = "条目编号不一致"
 
 @pytest.mark.parametrize("kind, source, target, reason", [
     ("desc", "Let $x=y$.", "设 $x=y^2$。", INLINE),
+    ("desc", r"At \$5 it weighs $x_i$.", r"单价 \$5，重量为 $x_j$。", INLINE),
+    ("desc", r"After `$50` take $x_i$.", r"在 `$50` 后取 $x_j$。", INLINE),
     ("desc", "Assume $x>0$.", "考虑这种情况。", INLINE),
     ("desc", "Let $x=y$.", "设 $x=$。", DANGLING),
     ("desc", EQ, SQ, DISPLAY),
@@ -268,3 +270,37 @@ def test_superscript_bullet_and_dot_are_equivalent():
     src = r"A cochain complex $C^{\bullet}$ with $Z^n(C^{\bullet}) = \ker(d^n)$."
     tr = r"余链复形 $C^{\cdot}$，其中 $Z^n(C^{\cdot}) = \ker (d^n)$。"
     assert parity._math_content_problems(src, tr, "u.md") == []
+
+
+@pytest.mark.parametrize("source, target", [
+    (r"C^{\bullet+1}", r"C^{\bullet+2}"),
+    (r"C^{\bullet,0}", r"C^{\cdot,1}"),
+    (r"C^{\bullet\bullet}", r"C^{\bullet}"),
+    (r"C^{\bullet}", r"C^{\bullet+1}"),
+    (r"C^{\bullet}s", r"C^\cdots"),
+    (r"C^{\cdot}s", r"C^\cdots"),
+    (r"C^{\bullet}", r"C^{\cdots}"),
+    (r"C_{\bullet}", r"C_{\cdot}"),
+])
+def test_dot_normalization_does_not_hide_changed_scripts(source, target):
+    errors = parity._math_content_problems("$%s$" % source, "$%s$" % target, "u.md")
+    assert any(INLINE in err for err in errors), errors
+
+
+@pytest.mark.parametrize("source, target", [
+    (r"C^{\bullet}", r"C^\cdot"),
+    (r"C^\bullet", r"C^ \cdot"),
+    (r"C^{\bullet}s", r"C^\cdot s"),
+    (r"C^{\bullet+1}", r"C^{\cdot+1}"),
+    (r"\frac{C^\bullet}{n}", r"\frac{C^{\cdot}}{n}"),
+])
+def test_dot_notation_matches_both_ways_without_review(source, target):
+    for a, b in [(source, target), (target, source)]:
+        review = []
+        assert not parity._math_content_problems("$%s$" % a, "$%s$" % b, "u.md", review=review)
+        assert review == []
+
+
+def test_multiplication_after_a_superscript_still_requires_operand():
+    errors = parity._math_content_problems(r"$C^\bullet x$", r"$C^\bullet \cdot$", "u.md")
+    assert any(DANGLING in err for err in errors)

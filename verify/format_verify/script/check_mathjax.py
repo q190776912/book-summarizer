@@ -42,92 +42,116 @@ BAD_ENVS = frozenset({
     'array', 'matrix', 'pmatrix', 'bmatrix', 'vmatrix', 'Vmatrix',
     'smallmatrix', 'subarray', 'eqnarray', 'eqnarray*', 'CD',
 })
-ENV_RE = re.compile(r'\\(begin|end)\{([^}]+)\}')
-TAG_RE = re.compile(r'\\tag\{')
+_ENV_OR_TAG = re.compile(r'\\(begin|end)\{([^}]+)\}|\\tag\{')
+_CTRL = re.compile(r'[\x00-\x09\x0b-\x1f]')
+_QUOTE = re.compile(r'^(?: *> ?)+')
+_FENCE = re.compile(r'[ \t]*(`{3,}|~{3,})')
+# 先消费转义对与成对的行内代码。\\$ 中的 $ 仍是定界符，\$ 中的不是。
+_TOKEN = re.compile(r'\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\$')
 
 
-def _strip_prefix(line):
-    """去掉 blockquote 前缀与首尾空白，保留 LaTeX 源码。"""
-    s = line.strip()
-    while s.startswith('>'):
-        s = s.lstrip('>').strip()
-    return s
+def mask_inline_literals(line):
+    """在散文检查分隔公式前，先屏蔽代码和转义的美元符号。"""
+    if '`' not in line and '\\$' not in line:
+        return line
+    return _TOKEN.sub(lambda m: ' ' if m[1] or m[0] == '\\$' else m[0], line)
 
 
-def _has_ctrl(s):
-    return any(ord(c) < 32 for c in s)
+def iter_math_fragments(text, *, include_unpaired=False):
+    """产出 (行号, 显示块序号或 0, 公式原文)。仅定界符计数时以 -1 标记未闭合行内式。"""
+    fence = None
+    block = 0
+    display = False
+    for ln, raw in enumerate(text.lstrip('\ufeff').replace('\r\n', '\n').split('\n'), 1):
+        line = _QUOTE.sub('', raw)
+        if not display:
+            match = _FENCE.match(line)
+            if fence:
+                if match and match[1].startswith(fence) and not line[match.end():].strip():
+                    fence = None
+                continue
+            if match and (match[1][0] != '`' or '`' not in line[match.end():]):
+                fence = match[1]
+                continue
+        # 定界行的缩进在公式外。其余行保留行首和行末控制字符。
+        if line.strip(' \t') == '$$':
+            if not display:
+                block += 1
+            display = not display
+            continue
+
+        start = 0 if display else None
+        pos = 0
+        while (token := _TOKEN.search(line, pos)):
+            pos = token.end()
+            if token[0] != '$':
+                continue
+            # $x$$y$ 中间先闭合行内式，剩下的 $ 再开启下一式。
+            if not display and start is not None:
+                yield ln, 0, line[start:token.start()]
+                start = None
+            elif line.startswith('$', pos):
+                pos += 1
+                if display:
+                    yield ln, block, line[start:token.start()]
+                    start = None
+                else:
+                    block += 1
+                    start = pos
+                display = not display
+            elif not display:
+                start = pos
+        if display:
+            yield ln, block, line[start:]
+        elif include_unpaired and start is not None:
+            yield ln, -1, line[start:]
+
+
+def count_inline_dollars(text):
+    """计算非代码、非展示块里的未转义美元符号，保留未配对标记。"""
+    return sum(2 if block == 0 else 1
+               for _, block, _ in iter_math_fragments(text, include_unpaired=True)
+               if block <= 0)
 
 
 def scan_text(text):
-    """返回 [(行号1基, 环境名, 源码片段)]，每个 MathJax 不兼容的 \tag 一条。"""
-    lines = text.splitlines()
+    r"""返回 [(行号1基, 环境名, 源码片段)]，按出现顺序检查环境与 \tag。"""
     problems = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        first = lines[i].strip()
-        if not (first.startswith('$$') or first == '> $$'):
-            i += 1
+    stack = []
+    active = None
+    for ln, block, code in iter_math_fragments(text):
+        if not block:
             continue
-        # 收集 display 块（直到下一个 $$ / > $$）
-        j = i
-        stack = []
-        while j < n:
-            code = _strip_prefix(lines[j])
-            is_close = (j > i and (code == '$$' or code.endswith('$$')))
-            if is_close:
-                break
-            # 环境栈
-            for m in ENV_RE.finditer(code):
-                kind, env = m.group(1), m.group(2)
-                if kind == 'begin':
-                    stack.append(env)
-                elif stack and stack[-1] == env:
+        if block != active:
+            stack.clear()
+            active = block
+        for m in _ENV_OR_TAG.finditer(code):
+            kind, env = m.groups()
+            if kind == 'begin':
+                stack.append(env)
+            elif kind == 'end':
+                if stack and stack[-1] == env:
                     stack.pop()
-            # \tag 判定
-            for _ in TAG_RE.finditer(code):
-                if stack and stack[-1] in BAD_ENVS:
-                    problems.append((j + 1, stack[-1], code[:80]))
-            j += 1
-        i = j + 1
+            elif stack and stack[-1] in BAD_ENVS:
+                problems.append((ln, stack[-1], code[:80]))
     return problems
 
 
 def scan_control_chars(text):
-    """返回 [(行号1基, 源码片段)]：行内或显示公式内部含字面控制字符。
+    """只返回命中控制字符的公式片段，不把同一行正文中的 TAB 计入诊断。"""
+    if not _CTRL.search(text):
+        return []
+    return [(ln, code) for ln, _, code in iter_math_fragments(text) if _CTRL.search(code)]
 
-    只判公式内部（`$$...$$` 块内，或行内成对 `$...$` 的奇数段）；正文缩进与
-    表格制表符不判。控制字符含 U+0000–U+001F（TAB / VT / FF / CR 等）。
-    """
-    lines = text.splitlines()
-    out = []
-    in_display = False
-    for idx, line in enumerate(lines, 1):
-        code = _strip_prefix(line)
-        if code.startswith('$$'):
-            inner = code[2:]
-            if inner.endswith('$$'):
-                inner = inner[:-2]
-            if _has_ctrl(inner):
-                out.append((idx, code))
-            else:
-                in_display = not in_display
-            continue
-        if in_display:
-            if _has_ctrl(code):
-                out.append((idx, code))
-            continue
-        parts = code.split('$')
-        for k in range(1, len(parts), 2):
-            if _has_ctrl(parts[k]):
-                out.append((idx, code))
-                break
-    return out
+
+def read_source(path):
+    # 默认文本模式会在扫描之前把 \rho 误转义产生的孤立 CR 变成 LF。
+    with open(path, 'r', encoding='utf-8-sig', errors='replace', newline='') as fh:
+        return fh.read()
 
 
 def scan_file(path):
-    with open(path, 'r', encoding='utf-8', errors='replace') as fh:
-        return scan_text(fh.read())
+    return scan_text(read_source(path))
 
 
 def format_problems(path, problems):
@@ -142,10 +166,10 @@ def format_problems(path, problems):
 def format_control_chars(path, problems):
     out = []
     for ln, code in problems:
-        codes = ' '.join('U+%04X' % ord(c) for c in code if ord(c) < 32)
-        out.append('[math-ctrl] %s:%d 公式内含字面控制字符 %s（如 TAB）；'
-                   '多半是 \\tau/\\to/\\theta 等命令的反斜杠被误转义，'
-                   '须写回字面反斜杠命令: %s' % (path, ln, codes, code[:100]))
+        codes = ' '.join('U+%04X' % ord(c) for c in dict.fromkeys(_CTRL.findall(code)))
+        excerpt = _CTRL.sub(lambda m: '<U+%04X>' % ord(m[0]), code[:100])
+        out.append('[math-ctrl] %s:%d 公式内含字面控制字符 %s，'
+                   '请核对 \\tau、\\rho 等命令的反斜杠是否被误转义。%s' % (path, ln, codes, excerpt))
     return out
 
 
@@ -169,8 +193,7 @@ def main(argv=None):
     total = 0
     for p in files:
         try:
-            with open(p, 'r', encoding='utf-8', errors='replace') as fh:
-                text = fh.read()
+            text = read_source(p)
             problems = scan_text(text)
             ctrl = scan_control_chars(text)
         except OSError as exc:

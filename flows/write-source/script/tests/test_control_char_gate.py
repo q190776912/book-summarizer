@@ -88,6 +88,23 @@ class TestControlCharGate(unittest.TestCase):
         self.assertEqual(len(hits), 1, hits)
         self.assertIn("U+0009", hits[0])
 
+    def test_control_checks_include_headings_and_display_edges(self):
+        for kind in ("chapter", "section", "item", "desc", "exercise"):
+            for text, code in (("## 1 The value $\tau$", "U+0009"),
+                               ("Given\n\n$$\n\tau>0\n$$", "U+0009"),
+                               ("Given\n\n$$\nx=\rho(y)\n$$", "U+000D")):
+                with self.subTest(kind=kind, code=code, text=text):
+                    ok, hits = _problems(text, utype=kind)
+                    self.assertFalse(ok)
+                    self.assertIn(code, " ".join(hits))
+
+    def test_prose_tab_does_not_add_a_second_math_warning(self):
+        ok, hits = _problems("A\tB and $x\x07lpha$.")
+        self.assertFalse(ok)
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("U+0007", hits[0])
+        self.assertNotIn("U+0009", hits[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

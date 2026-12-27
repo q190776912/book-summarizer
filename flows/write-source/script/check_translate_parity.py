@@ -83,6 +83,7 @@ from data.book_structure.book_structure import (chapter_label, list_chapter_keys
 import split_draft_units as _split
 import gate_units as _gate
 import check_unit_quality as _quality
+from check_mathjax import iter_math_fragments
 from lib.unit_markers import marker_manifest_mismatch
 from lib.translation_targets import targets, units_for
 from key_parse import COMBINED_LABEL_KINDS
@@ -330,6 +331,15 @@ _SIGN = {">": r"正(?:数|的)?|大于\s*0|positive", "<": r"负(?:数|的)?|小
          "=": r"零|0|zero", r"\ne": r"非零|不为\s*0|nonzero"}
 
 
+def _unbrace_script(match):
+    r"""去掉单原子括号时保留控制词边界，例如 C^{\cdot}s 与 C^\cdot s。"""
+    atom = match[2]
+    following = match.string[match.end():match.end() + 1]
+    if re.fullmatch(r"\\[A-Za-z]+", atom) and re.match(r"[A-Za-z]", following):
+        atom += " "
+    return match[1] + atom
+
+
 def _inline_key(core):
     """只在行内对应判断中允许 x_i / x_{i} 等等价写法。"""
     core = re.sub(r"\\ast(?![A-Za-z]) ?", "*", core)
@@ -338,16 +348,15 @@ def _inline_key(core):
     core = re.sub(r"\\(le|ge|ne)q(?![A-Za-z])", r"\\\1", core)
     # 上标位置的 \bullet 与 \cdot 是同一个「点记号」（链复形/上同调体例），
     # 源译各自选用不算内容不一致（2026-12-27 Etingof ch1 0010 实测）。
-    core = re.sub(r"\^\s*\{?\\(?:bullet|cdot)\}?", r"^\\cdot", core)
-    return _SCRIPT_BRACE.sub(r"\1\2", core)
+    # 只换命令，保留复合上标和外层分组。括号由单原子规则成对去掉。
+    core = re.sub(r"(\^\{?)\\bullet(?![A-Za-z])", r"\1\\cdot", core)
+    return _SCRIPT_BRACE.sub(_unbrace_script, core)
 
 
 def _inline_pairs(body):
-    """保留原始表达式和行号供定位。折叠显示式时保留它占用的行数。"""
-    prose = _DISPLAY_RE.sub(lambda m: "\n" * m[0].count("\n"), body)
-    return [(_math_core(raw[1:-1]), raw, line)
-            for line, text in enumerate(prose.splitlines())
-            for raw in _INLINE_RE.findall(text)]
+    """与公式检查共用定界规则，保留原始表达式和从 0 开始的行号。"""
+    return [(_math_core(expr), "$" + expr + "$", ln - 1)
+            for ln, block, expr in iter_math_fragments(body) if not block]
 
 
 def _sign_in_prose(lhs, op, text):
@@ -369,7 +378,9 @@ def _inline_change(a, b):
     if a.rstrip("!") == b.rstrip("!"):
         return "阶乘"
     base = _SCRIPT.sub("", a)
-    if base and base == _SCRIPT.sub("", b) and _SCRIPT.findall(a) != _SCRIPT.findall(b):
+    # 控制词与相邻字母粘连也会改变上标，例如 C^\cdot s → C^\cdots。
+    if (base and (base == _SCRIPT.sub("", b) or a.replace(" ", "") == b.replace(" ", ""))
+            and _SCRIPT.findall(a) != _SCRIPT.findall(b)):
         return "上下标"
     if (_RELATION.findall(a) != _RELATION.findall(b) and
             _RELATION.sub("=", a).replace(" ", "") == _RELATION.sub("=", b).replace(" ", "")):
@@ -563,6 +574,7 @@ def _math_content_problems(src_body, tr_body, fname, *, review=None):
     attested = {re.sub(r"\s+", "", raw) for _, raw, _ in src_inline}
     dang = [raw for _, raw, _ in tr_inline
             if _DANGLING_RE.search(raw[1:-1].rstrip())
+            and not re.search(r"\^\s*\\cdot\s*$", raw[1:-1])
             and re.sub(r"\s+", "", raw) not in attested
             and not _op_named_in_source("$" + raw[1:-1].strip() + "$", src_body)]
     if dang:

@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), 'verify', 'format_verify', 'script'))
-from check_mathjax import scan_text, scan_control_chars  # noqa: E402
+from check_mathjax import format_control_chars, main, scan_text, scan_control_chars  # noqa: E402
 
 
 def test_tag_inside_aligned_flagged():
@@ -110,3 +110,66 @@ def test_literal_tab_outside_math_ok():
 
 def test_proper_backslash_commands_ok():
     assert scan_control_chars(r'若 $x \in \partial U$ 则 $\tau \equiv 0$，且 $\theta \wedge \tau = 0$。') == []
+
+
+def test_display_keeps_control_chars_at_line_edges_and_in_quotes():
+    for prefix in ('', '> ', '> > '):
+        for expr in ('\tau', 'x\t', '\t', '\theta > 0', '\rho(x)'):
+            text = '\r\n'.join(prefix + part for part in ('$$', expr, '$$'))
+            assert scan_control_chars(text) == [(2, expr)]
+    assert not scan_control_chars('\t$$\r\n\\tau\r\n\t$$\r\n')
+
+
+def test_math_controls_survive_line_splitting_and_file_reads(tmp_path, capsys):
+    for code in (0, 9, 11, 12, 13, 28, 29, 30, 31):
+        text = '\ufeff$$\r\nx=' + chr(code) + 'ho(y)\r\n$$\r\n'
+        path = tmp_path / 'test.md'
+        path.write_bytes(text.encode('utf-8'))
+        assert main([str(path)]) == 1
+        output = capsys.readouterr().out
+        assert 'test.md:2 ' in output and 'U+%04X' % code in output
+    path.write_bytes(b'$$\r\nx=\\rho(y)\r\n$$\r\n')
+    assert main([str(path)]) == 0
+
+
+def test_only_paired_unescaped_dollars_delimit_math():
+    assert scan_control_chars('Cost \\$5, with $\tau>0$.') == [(1, '\tau>0')]
+    assert scan_control_chars('Cost \\$5\tper item, with $x=1$.') == []
+    assert scan_control_chars('Cost $5\tper item.') == []
+    assert scan_control_chars('Text $x\\$y\tz$') == [(1, 'x\\$y\tz')]
+    assert scan_control_chars('Text \\\\$\tau$') == [(1, '\tau')]
+
+
+def test_code_and_single_line_display_do_not_leak_state():
+    text = ('``$x\ty$`` and `$` plus $x=1$\n'
+            '> ```text\n> $$\n> $x\ty$\n> ```\n'
+            '~~~\n$x\ty$\n~~~\n'
+            '$$x=1$$\nColumn A\tColumn B\n'
+            '$x$$\tau$\n$$\nx\ty\n$$\n'
+            '$$x\tz$$\nA\tB\n`$y` then $\theta$')
+    assert scan_control_chars(text) == [(11, '\tau'), (13, 'x\ty'), (15, 'x\tz'), (17, '\theta')]
+
+
+def test_diagnostics_only_name_controls_in_math():
+    hits = scan_control_chars('A\tB and $x\x07lpha$ and $\x08eta$.')
+    assert hits == [(1, 'x\x07lpha'), (1, '\x08eta')]
+    detail = '\n'.join(format_control_chars('demo.md', hits))
+    assert 'U+0009' not in detail and 'U+0007' in detail and 'U+0008' in detail
+
+
+def test_environment_and_tag_order_in_one_line_and_code_fences():
+    block = r"$$\begin{aligned}x=y\tag{1}\end{aligned}$$"
+    hits = scan_text("```tex\n" + block + "\n```\n" + block)
+    assert len(hits) == 1 and hits[0][:2] == (4, 'aligned')
+    assert not scan_text(r"$$\begin{aligned}x=y\end{aligned}\tag{1}$$")
+
+
+def test_format_verification_skips_code_but_checks_real_math(tmp_path):
+    from verify.format_verify.script.format_verify import check_katex
+    path = tmp_path / 'mixed.md'
+    for prefix in ("The literal `$50` and ", "```sh\nprintf '$5'\n```\n\nTake ",
+                   r"At \$5 take ", r"Use ``the `$50` price`` and "):
+        path.write_bytes((prefix + r"$\tau>0$.").replace('\n', '\r\n').encode())
+        assert check_katex(str(path)) == (False, [])
+    path.write_bytes(b'With `$50` and $x_i.\r\n')
+    assert check_katex(str(path))[0]

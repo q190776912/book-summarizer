@@ -45,6 +45,21 @@ class TestMergedViewReuse(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(len(vc._TMP_VIEWS), 1)
 
+    def test_split_and_verification_view_preserve_isolated_cr(self):
+        from tools.split_chapters import _plan_split
+        from verify.format_verify.script.format_verify import check_katex
+        chapter = Path(self.d.name) / "Chapter10_Algebra.md"
+        chapter.write_bytes(b"# Chapter 10\r\n\r\n## 10.1 A\r\n\r\nText.\r\n\r\n"
+                            b"## 10.2 B\r\n\r\n$$\r\nA=\rho f\r\n$$\r\n")
+        _, pieces = _plan_split(str(chapter), 0, 10, "en")
+        self.assertEqual(len(pieces), 2)
+        for path, content in zip(self.files, pieces.values()):
+            Path(path).write_text(content, encoding="utf-8")
+        view = vc._merged_temp_path(self.d.name, 10, self.files)
+        error, messages = check_katex(view)
+        self.assertTrue(error)
+        self.assertIn("U+000D", str(messages))
+
     def test_kind_separates_main_and_pair_views(self):
         main = vc._merged_temp_path(self.d.name, 10, self.files)
         pair = vc._merged_temp_path(self.d.name, 10, self.files, kind="pair")

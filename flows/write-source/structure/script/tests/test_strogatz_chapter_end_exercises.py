@@ -121,6 +121,12 @@ def _scan(pages, ch):
 class TestExerciseGroupLatch(unittest.TestCase):
     """判据 1：闩锁内重复节号不发 SEC、不解锁。"""
 
+    def test_wrapped_reference_is_not_an_exercise(self):
+        rows = _scan([["EXERCISES FOR CHAPTER 10", "10.11 Continue the calculation of the estimates in Example",
+                       "10.1.18.", "(a) Reproduce the figure.",
+                       "10.1.19. Prove the statement."]], 10)
+        self.assertEqual([r[2] for r in rows if r[1] == "EXER"], ["10.11", "10.1.19"])
+
     def test_group_head_does_not_release_latch(self):
         rows = _scan([BODY[0], BODY[2]], 2)
         secs = [r[2] for r in rows if r[1] == 'SEC']

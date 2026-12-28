@@ -149,6 +149,7 @@ from data.book_structure.book_structure import (
 import split_draft_units as _split
 import check_unit_quality as _quality
 from lib.unit_order import check_unit_order
+from lib.unit_integrity import duplicate_bodies
 from lib.problem_coverage import coverage_problems, page_floor_problems, \
     chapter_exercise_problems, duplicate_exercise_statement_problems, \
     vi_omitted_problem_blocks, consolidated_head_chains
@@ -830,6 +831,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
         if u["type"] in ("item", "desc", "exercise"):
             img_units_by_key.setdefault(str(u["key"]), []).append(u["file"])
     observed_imgs = set()
+    included_bodies = []
     matched = False
     for u in units:
         if only_unit and u["file"] != only_unit:
@@ -841,6 +843,8 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
             continue
         present_files.add(u["file"])
         mark, uid, utype, key, body, bh = _read_unit(up, preserve_cr=True)
+        if mark == "DONE" and not only_unit:
+            included_bodies.append((u, body))
         if units_sub != "units" and "src_hash" in u:
             source = os.path.join(ext, _ac.OUT_DIR_NAME, "units", unit_dir_name(ch_key), u["file"])
             if not u["src_hash"] or _read_unit(source)[-1] != u["src_hash"]:
@@ -1044,6 +1048,7 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
     # 这正是「全绿仍读起来次序混乱」的根因。真值取契约节点 page_start（源书物理页序，
     # 比契约列表序更可靠，列表序可能被陈旧拆分排乱）。章末 dash 习题（N-M）豁免。
     problems.extend(check_unit_order(contract, units))
+    problems.extend(duplicate_bodies(included_bodies))
     # 🔴 章级闸 ⑫：节末**编号内容**（典型形态＝节末 Problems 题面）覆盖对账。抽取期把
     # 习题块灌进前一编号项 / 证明节点的子树时，该节根本不出习题单元，写手看不见「该写
     # 12 道题」这件事，既有闸门也全看不见（tag / 图片 / 正文非空 / ⑩ 反向覆盖都是按

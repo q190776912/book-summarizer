@@ -44,6 +44,11 @@ def _hits(src, tr):
     return _math_content_problems(src, tr, "0014_item_x.md")
 
 
+def test_inline_power_base_change():
+    assert any("幂底数" in p for p in _hits("of $2^n$ strings", "共 $27^n$ 个串"))
+    assert not _hits("of $27^{n}$ strings", "共 $27^n$ 个串")
+
+
 # ── 负向：真实事故样本必须被抓 ────────────────────────────────────────────
 
 def test_truncated_inline_math_flagged():

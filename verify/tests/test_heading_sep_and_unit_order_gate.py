@@ -94,6 +94,14 @@ class TestHeadingSepIsLive(unittest.TestCase):
 
 
 class TestUnitOrderNoEvidence(unittest.TestCase):
+    def test_content_errors_override_full_coverage(self):
+        status, out = _run_report(md_order_stats=dict(_OK_STATS, content_errors=["changed"]))
+        self.assertEqual(status, "FAIL")
+        self.assertIn("changed", out)
+        status, out = _run_report(md_order_stats=dict(_OK_STATS, content_review=["inspect"]))
+        self.assertEqual(status, "PASS")
+        self.assertIn("inspect", out)
+
     def test_unmeasured_stats_shape(self):
         s = uo._unmeasured_stats("contract-or-units-missing")
         self.assertTrue(s["unmeasured"])

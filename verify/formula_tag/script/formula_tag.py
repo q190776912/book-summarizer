@@ -3360,6 +3360,16 @@ def _reset_on_section_misplaced(src: 'SourceFormulaIndex', sec: str, n: str,
     return True
 
 
+def _effective_ignore(keys, known, tags):
+    """已登记真号允许省略，但写进成稿后仍须检查其重复、归属和公式配对。
+
+    只撤销已出现真号的全局豁免。保留纯 OCR 噪声及单节豁免，避免影响
+    重启编号的其他小节。
+    """
+    present = {t.normalized for t in tags if t.normalized in known}
+    return {k for k in keys if "#" in str(k) or SourceFormulaIndex.norm(str(k)) not in present}
+
+
 def _split_scoped_ignore(keys) -> tuple:
     """Split ignore keys into ``(global_numbers, scoped_(sec, num)_pairs)``.
 
@@ -3562,7 +3572,12 @@ class QLayer(VerifyLayer):
         _degraded = bool(_ledger_coherence is not None and _lc_min is not None
                          and _ledger_coherence < _lc_min)
 
+        evidence_review = {}
+
         def _degrade_warn(om_rows, mp_rows, tm_rows):
+            # 证据不足的候选仍进入机器可读报告，不能只在 stderr 留下摘要。
+            evidence_review.update(coherence=_ledger_coherence, threshold=_lc_min,
+                                   order=om_rows, misplaced=mp_rows, pairing=tm_rows)
             skipped = []
             for rows_, label in ((om_rows, 'ORDER_MISMATCH'),
                                  (mp_rows, 'MISPLACED'),
@@ -3652,6 +3667,7 @@ class QLayer(VerifyLayer):
             else:
                 tags_sec = _extract_summary_tags_sectioned(
                     ctx.md_file, _sec_find_re, _sec_split_re)
+                fignore = _effective_ignore(fignore, fknown, (t for _, t in tags_sec))
                 src = SourceFormulaIndex(ctx.ext_dir, patterns, False, fignore,
                                           keep_cross_refs=fkeep,
                                           known_book=fknown,
@@ -3701,6 +3717,7 @@ class QLayer(VerifyLayer):
                           file=sys.stderr)
                 return LayerResult(code='Q', metadata={
                     'q_checked': True,
+                    'q_evidence_review': evidence_review,
                     'q_fabricated': fab,
                     'q_inconsistent': inc,
                     'q_missing': miss,
@@ -3712,6 +3729,7 @@ class QLayer(VerifyLayer):
                 })
 
         tags = _extract_summary_tags(ctx.md_file)
+        fignore = _effective_ignore(fignore, fknown, tags)
         src = SourceFormulaIndex(ctx.ext_dir, patterns, chapter_prefix, fignore,
                                  ncomp=ncomp, keep_cross_refs=fkeep,
                                  known_book=fknown)
@@ -3743,6 +3761,7 @@ class QLayer(VerifyLayer):
             om, mp, tm = [], [], []
         return LayerResult(code='Q', metadata={
             'q_checked': True,
+            'q_evidence_review': evidence_review,
             'q_fabricated': fab,
             'q_inconsistent': inc,
             'q_missing': miss,

@@ -49,6 +49,7 @@ from verify.script.base import VerifyLayer, LayerResult
 from data.book_structure.book_structure import (
     chapter_json_path, unit_dir_name, prime_chapter_kinds)
 from lib.unit_markers import is_unit_marker_line
+from lib.unit_integrity import delivery_integrity
 from lib.unit_order import (check_delivered_order, check_unit_order,
                             md_block_occurrences, md_unit_positions, norm_text,
                             split_unmeasurable)
@@ -117,8 +118,8 @@ def _pick_units_sub(ext, ch, lang):
     return "units"
 
 
-def _unit_bodies(units_dir, units):
-    """每条单元文件的**正文**（首行标记剥掉、空白归一化后的非空行序列）。
+def _raw_bodies(units_dir, units):
+    """每条单元文件的正文，缺失与合法空正文分别用 None 和空串表示。
 
     与 ``merge_units._read_body`` 同一口径（首行 ``<!-- book-summarizer … unit: … -->``
     是登记处抄本、不进交付 md），标记识别单源 ``lib/unit_markers``。
@@ -128,17 +129,17 @@ def _unit_bodies(units_dir, units):
         fn = (u or {}).get("file") if isinstance(u, dict) else None
         p = os.path.join(units_dir, fn) if fn else None
         if not p or not os.path.exists(p):
-            out.append([])
+            out.append(None)
             continue
         try:
-            with open(p, encoding="utf-8") as f:
+            with open(p, encoding="utf-8-sig") as f:
                 raw = f.read().split("\n")
         except Exception:
-            out.append([])
+            out.append(None)
             continue
         if raw and is_unit_marker_line(raw[0]):
             raw = raw[1:]
-        out.append([norm_text(l) for l in raw if norm_text(l)])
+        out.append("\n".join(raw))
     return out
 
 
@@ -203,7 +204,8 @@ def _delivered_order_text(ext, ch, md_text, lang, contract):
     # 集合相同、D-注与节标题先后差 26 位），中文交付 md 的真实拼接序就是译版 manifest 顺序。
     if not m_units:
         return [], _unmeasured_stats("units-manifest-empty")
-    bodies = _unit_bodies(_units_dir(ext, ch, sub), m_units)
+    raw = _raw_bodies(_units_dir(ext, ch, sub), m_units)
+    bodies = [list(filter(None, map(norm_text, (s or "").split("\n")))) for s in raw]
     positions = md_unit_positions(bodies, md_text)
     # `merge:false` 单元按书写要求（V-I 集中习题块省略）本就不进交付 md →
     # 既不该被定位，也不该进覆盖率分母（否则每本省略习题的书都显示「覆盖不足」）。
@@ -234,6 +236,9 @@ def _delivered_order_text(ext, ch, md_text, lang, contract):
              "unmeasurable": len(um), "um_keys": [_label(i) for i in um],
              "ambiguous": len(ambig), "amb_keys": [_label(i) for i in ambig],
              "unlocated": [_label(i) for i in unloc]}
+    errors, review = delivery_integrity(m_units, raw, positions, md_text)
+    if errors or review:
+        stats.update(content_errors=errors, content_review=review)
     if not expected_all:
         return [], stats
     return check_delivered_order(contract, m_units, positions), stats

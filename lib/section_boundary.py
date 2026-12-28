@@ -865,8 +865,10 @@ def scan_text(lines, page_ctx=None):
                 else:
                     kinds.append(sig[0])
                     details.append(sig[1])
-                    if sig[0] == 'heading_late':
-                        severity = 'high'
+                    if sig[0] in ('heading_late', 'heading_early'):
+                        # 此分支已有同方向的行内标题证据，印面又独立确认。
+                        # 不降级此前判定的 stranded_opening。
+                        severity = 'blocking'
 
         if kinds:
             findings.append({

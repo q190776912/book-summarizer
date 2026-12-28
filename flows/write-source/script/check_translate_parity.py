@@ -377,6 +377,11 @@ def _inline_change(a, b):
         return "范数或绝对值边界"
     if a.rstrip("!") == b.rstrip("!"):
         return "阶乘"
+    # 相同指数、同一位置的整数底数发生替换（2^n → 27^n）。
+    # 不把 2x^n 之类的系数、下标或数字的尾部当成底数。
+    powers = [re.fullmatch(r"([1-9]\d*|0)(\^.+)", expr) for expr in (a, b)]
+    if all(powers) and powers[0][2] == powers[1][2]:
+        return "幂底数"
     base = _SCRIPT.sub("", a)
     # 控制词与相邻字母粘连也会改变上标，例如 C^\cdot s → C^\cdots。
     if (base and (base == _SCRIPT.sub("", b) or a.replace(" ", "") == b.replace(" ", ""))

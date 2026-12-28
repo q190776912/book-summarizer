@@ -41,6 +41,7 @@ NONBLOCKING_BUCKETS = (
     ("q_order_mismatch", "q_order_mismatch"),
     ("q_misplaced", "q_misplaced"),
     ("q_tag_mismatch", "q_tag_mismatch"),
+    ("q_evidence_review", "q_evidence_review"),
     ("q_letter_led", "q_letter_led"),
     # U 层「交付 md 自身顺序」= 非阻断 WARN（判据见 lib/unit_order.check_delivered_order）。
     ("md_order_problems", "md_order_problems"),
@@ -60,6 +61,7 @@ def _computed(r):
     # 否则每章每语种都会多出一个小 JSON（收官书满 corpus 的零信息产物）。
     st = r.get("md_order_stats") or {}
     if st and (r.get("md_order_problems")
+               or st.get("content_errors") or st.get("content_review")
                or int(st.get("located") or 0) != int(st.get("expected") or 0)
                # 「量不到」也触发：分母已剔掉它们，覆盖率会显示 100%，此时旁路 JSON
                # 是这些条目的**唯一全量落点**（报告行只印前 12 条）。

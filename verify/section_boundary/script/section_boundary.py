@@ -1,4 +1,4 @@
-"""section_boundary.py — S 层：章节边界内容错位检测（WARN，非阻断）。
+"""section_boundary.py — S 层：章节边界检测，证据充分的错挂阻断交付。
 
 本层只做**检测**，不改文件（``auto_fixable = False``）。判据与实现细节见
 ``verify/section_boundary/section_boundary.md``（SSOT）；本文件仅做 verify

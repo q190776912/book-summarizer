@@ -2195,6 +2195,10 @@ def scan(extract_dir, ch, start, end, mode, section_depths=None, chapter_first=N
                 if in_exercise:
                     m = EXER_3N.match(ln)
                     if m and int(m.group(1)) == ch:
+                        # 习题内部同样会跨行引用例题。不能把 “... in Example”
+                        # 下一行的 “10.1.18.” 当作题头，截走 10.11 的全部小问。
+                        if _xref_wrap_phantom(_prev_line, ln, m.end()):
+                            continue
                         rows.append((p, 'EXER', '%s.%s.%s' % m.group(1, 2, 3),
                                      ln[m.end():].strip()[:90]))
                         continue

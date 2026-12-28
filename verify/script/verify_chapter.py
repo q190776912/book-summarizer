@@ -650,6 +650,13 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
         # 像「查过且零问题」，直接违反 verify.md:44 的 no-op 红线。
         q_disp = (f"QF:{qf}/{qi}/{qm}" if r.get('q_checked')
                   else ("Q:UNCONFIGURED" if r.get('q_unconfigured') else "Q:SKIPPED"))
+        if r.get("q_evidence_review"):
+            q_disp += " Q:REVIEW"
+        content = r.get("md_order_stats") or {}
+        content_counts = (len(content.get("content_errors") or []),
+                          len(content.get("content_review") or []))
+        if any(content_counts):
+            q_disp += " U-content:FAIL=%d,REVIEW=%d" % content_counts
         print(f"  {chapter_label(r['ch']):>9s}: {status:4s}  M:{tm} B:{bl} Dc:{dcont} Dmiss:{dmiss} "
               f"FgMiss:{fgmiss} FgInv:{fginv} Emb:{emb_disp} F:{f_n} Osub:{osub} "
               f"{q_disp}  {os.path.basename(r['md'])}")

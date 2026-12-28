@@ -25,6 +25,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
@@ -69,6 +70,26 @@ def _run(ext, md, n_pages):
 
 
 class TestDashKeyInPlainPath(unittest.TestCase):
+    def test_degraded_findings_remain_available_for_review(self):
+        candidate = {"number": "3.5", "status": "TAG_MISMATCH"}
+        with tempfile.TemporaryDirectory() as d:
+            ext, md = _build(d, "$$\nx\\tag{3.5}\n$$\n", [""])
+            with mock.patch("tag_formula_pairing.ledger_coherence", return_value=0.2), \
+                    mock.patch("formula_tag._tag_pairing_rows", return_value=[candidate]):
+                meta = _run(ext, md, 1)
+            self.assertEqual(meta["q_tag_mismatch"], [])
+            self.assertEqual(meta["q_evidence_review"]["pairing"], [candidate])
+
+    def test_present_known_number_still_checks_duplicate(self):
+        with tempfile.TemporaryDirectory() as d:
+            ext, md = _build(d, "$$\nx\\tag{3.5}\n$$\n$$\ny\\tag{3.5}\n$$\n", [""])
+            cfg = dict(CFG, known_book=["3.5", "3.6"], ignore=["3.5", "3.6"])
+            ctx = VerifyContext(ch=3, start=1, end=1, md_file=md, ext_dir=ext,
+                                config=BookConfig(formula=cfg))
+            meta = QLayer().run(ctx).metadata
+            self.assertEqual([r["number"] for r in meta["q_inconsistent"]], ["3.5"])
+            self.assertEqual(meta["q_missing"], [])
+
     def test_hyphen_key_silences_missing_in_plain_path(self):
         """事故本体：连字符键 `3-5` 须在纯章路径屏蔽规范化后的 `3.5`。
 

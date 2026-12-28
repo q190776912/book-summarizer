@@ -229,6 +229,7 @@ DEFAULT_RESULT: Dict[str, Any] = {
     'section_boundary_findings': [], 'section_boundary_stats': {},
     # Q-LAYER: formula sequence-label audit (opt-in via `formula` map; see q_layer.py).
     'q_checked': False,
+    'q_evidence_review': {},
     'q_unconfigured': [],
     'q_fabricated': [], 'q_inconsistent': [], 'q_missing': [],
     'q_order_mismatch': [], 'q_misplaced': [],

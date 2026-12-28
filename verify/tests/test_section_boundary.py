@@ -137,6 +137,7 @@ class SectionBoundarySignalsTest(unittest.TestCase):
         second = _find(fs, "Second Section")
         self.assertIsNotNone(second, fs)
         self.assertIn("heading_late", second["kinds"])
+        self.assertEqual(second["severity"], "blocking")
 
     def test_tail_snippet_detects_welded_desc_block(self):
         old = ("Old section body text that is printed before the heading and "

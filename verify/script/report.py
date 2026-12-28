@@ -569,6 +569,11 @@ def print_result(r):
         q_om = r.get('q_order_mismatch', []) or []
         q_mp = r.get('q_misplaced', []) or []
         q_tm = r.get('q_tag_mismatch', []) or []
+        evidence = r.get('q_evidence_review') or {}
+        if evidence:
+            n = sum(len(evidence[k]) for k in ("order", "misplaced", "pairing"))
+            print(f"\nQ-LAYER [REVIEW] 原页配对证据不足，{n} 项候选需复核"
+                  "（顺序、位置、标签配对，详见 verify_detail）")
         if q_fab:
             problems += 1
             print(f"\nQ-LAYER FORMULA FABRICATED ({len(q_fab)}): summary \\tag number "
@@ -667,6 +672,16 @@ def print_result(r):
     # 判据与阻断侧同源（_monotonic_problems），差别只在被测序列。
     md_order = r.get('md_order_problems', []) or []
     md_st = r.get('md_order_stats', {}) or {}
+    for key, level in (("content_errors", "BLOCKING"), ("content_review", "REVIEW")):
+        findings = md_st.get(key) or []
+        if findings:
+            if key == "content_errors":
+                problems += 1
+            print(f"\nU-LAYER CONTENT [{level}] ({len(findings)}) 单元与成稿对账")
+            for finding in findings[:12]:
+                print(f"  {finding}")
+            if len(findings) > 12:
+                print("  完整清单见 verify_detail")
     if md_order:
         print(f"\nU-LAYER DELIVERED ORDER ({len(md_order)}) [WARN, non-blocking]: "
               f"**交付 md 文本里读到的**单元次序与原书页码矛盾（跨页/跨节错位）——manifest 全绿"
@@ -716,7 +731,7 @@ def print_result(r):
               f"；位置歧义 {md_st.get('ambiguous')} 条（整块正文在交付里出现 ≥2 次，不判序；"
               f"前 {min(len(_amb), 12)} 条：{', '.join(_amb[:12])}"
               + ("，全量见 verify_detail 旁路" if len(_amb) > 12 else "") + "）"))
-    # S-LAYER: section-boundary content misplacement (WARN, non-blocking).
+    # S-LAYER: 证据充分的错挂阻断，其他疑点单列。
     # 边界错位 = 上一节尾巴挂到下一节标题后 / 下一节开头留在上一节末尾 /
     # 同段内容在边界两侧重复。D 层（节头连续）与 B 层（编号连续）都看不见，
     # 必须单独列；修复是整块搬移 + manifest 同步，本层只报不改。
@@ -730,11 +745,13 @@ def print_result(r):
     if sb_blocking:
         problems += 1
         print(f"\nS-LAYER MISATTRIBUTION / BLOCKING ({len(sb_blocking)}): "
-              f"节标题连同开头正文被错挂到上一节末尾——这是实质内容错位，"
+              f"节标题与正文的归属或位置不一致，"
               f"须按印面把整块搬回所属单元并同步 units/manifest（禁止手改交付 md）：")
         for f in sb_blocking:
             print(f"  ! §{f.get('section') or '?'} (line {f.get('line') or 0}) "
                   f"{(f.get('detail') or '')[:260]}")
+    sb_findings = [f for f in sb_findings if not isinstance(f, dict)
+                   or f.get("severity") != "blocking"]
     if sb_findings:
         print(f"\nS-LAYER SECTION BOUNDARY ({len(sb_findings)}) [WARN, non-blocking]: "
               f"节头附近存在**跨节内容错位 / 重复**（上一节尾巴落在新节标题之后、"
@@ -779,6 +796,7 @@ def print_result(r):
               f"/ {len(p_extra)} p-layer-fabricated-item "
               f"/ {len(p_verbose)} p-layer-verbose-prose / {len(p_proof_verbose)} p-layer-verbose-proof "
               f"/ {len(u_order)} u-layer-order / {1 if _u_noev else 0} u-layer-no-evidence "
+              f"/ {len(md_st.get('content_errors') or [])} u-layer-content "
               f"/ {len(sb_blocking)} s-layer-misattributed "
               f"{q_part}— {os.path.basename(md)}")
         return 'FAIL'

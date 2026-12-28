@@ -5,6 +5,9 @@
 > **注册机制**：本层脚本位于 `verify/formula_tag/script/formula_tag.py`，由 `verify/script/register_all.py` 用 `importlib` 按裸名扫描 `verify/*/script/` 自动发现并注册。`code = 'Q'` 是稳定字母代号（被 SKILL.md 与 per-book 记忆广泛引用，**不可更改**）；新增层无需改 `register_all.py` / `VerifyManager` / CLI。
 
 ## 目的
+
+同时登记在 `known_book` 和全局 `ignore` 的真号可以缺省。实际出现在成稿时恢复编号、位置和配对核查，单节豁免仍按原作用域处理。配对证据不足时，`q_evidence_review` 保留自洽率、阈值及原始候选供复核。U 层独立核对单元与交付成稿，原书 OCR 豁免不影响这一步。
+
 总结里带 `\tag{X}` 的公式，其序标必须与**书源公式编号集合 S** 1:1 对应；编造/错位/跨章阻断 FAIL，遗漏（未在 `formula.ignore` 登记）阻断 FAIL，公式内容人工对账。除编号集合成员关系外，Q 层还校验**编号序列顺序（ORDER_MISMATCH）**与**小节定位（MISPLACED）**——二者均为 WARN（非阻断），使 Q 成为覆盖编号集合成员 + 序列顺序 + 小节定位的完整公式序标校验。
 
 ## ⚠️ 执行前置（Pre-flight，强制）
@@ -190,6 +193,7 @@ q_missing
 q_order_mismatch
 q_misplaced
 q_tag_mismatch
+q_evidence_review
 q_letter_led
 q_rows
 ```

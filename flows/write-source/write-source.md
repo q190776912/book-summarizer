@@ -39,6 +39,21 @@
      ```bash
      python flows/write-source/script/split_draft_units.py "<extract_dir>" [ch ...]
      ```
+     已有单元默认跳过。修订章节结构后，先只读预览目标章的重建影响。省略章号会检查全书。
+
+     ```bash
+     python flows/write-source/script/split_draft_units.py "<extract_dir>" 3 --preview
+     python flows/write-source/script/split_draft_units.py "<extract_dir>" 3 --preview --diff
+     python flows/write-source/script/split_draft_units.py "<extract_dir>" 3 --preview --json
+     ```
+
+     - `ready` 表示可用 `--force --keep-done` 重建。原稿哈希和单元身份一致时保留已改稿。旧清单缺 `ntype` 时，只有两边的单元类型与非空编号组合均唯一、标题也一致才推断节点类型。
+     - `review` 列出会退回草稿、移位或移除的已完成单元。用 `--diff` 查看逐行差异，先对照原书、已改稿和译稿核对。确需应用该章变更时，在 `--force --keep-done` 后加 `--accept-changes <review_id>`。多章可逐章重复该选项。预览编号绑定该章的源目录、旧文件与拟写内容。发现差异先查原因，不能自动接受整批预览编号。
+     - `blocked` 表示无法安全重建，退出码为 2。检查首行与清单、单元归属、同号冲突和缺失的原稿哈希。只从可信历史记录核实，或用原章节结构、原书图片尺寸和对应拆稿版本复现并记录来源。不得用改写后的正文、译源快照或占位值填充。
+     - 章末独立保存的 `merge: false` 已完成习题，若新结构中没有对应习题且编号唯一，原文件和清单记录随章保留，缺失的哈希仍留空。编号、文件名或 id 冲突会阻止写入。它们继续接受门控，不参与拼接。
+
+     强制重建会先检查全部目标章，逐章切换前把旧目录留在 `<extract_dir>/_draft_backups`。重建后复核新增草稿和变更单元，按步骤 5–8 检查源稿和译稿。
+
      由内容化分章契约 `ch{N}.json` **拆出按写作顺序排列的单元目录**
      `<extract_dir>/book_structure/units/ch{N}/`（附录章为 `units/appendix{X}/`——本文所有 `ch{N}` 目录/文件处，附录章一律同理换成 `appendix{X}`，命名总则见 SKILL.md 附录命名总则）——**每个单元一个独立 md 文件**：
        * `chapter` 单元：`# 章标题`；
@@ -270,9 +285,7 @@
 
      单章输出优先使用 `-o`，其次使用 `final_md`。同一命令只指定一章或 `--all`，批量模式不接受 `-o`。输出不能占用其他章、其他语种或已有分节稿的路径。批量写入前会在 `_extract` 暂存旧稿。写入报错时恢复已替换的文件，并撤回本批新建文件。若恢复也失败，按报错给出的备份位置核对旧稿后再重试。
 
-     `--force --keep-done` 重建前逐一核对已完成单元的首行与原清单。发现错位要先核对正文归属。缺少或损坏的原始草稿哈希会阻止重建。优先从可信历史清单核实，不能用改写后的正文或译源快照重算。按原章节结构复现草稿时，核对单元归属、原书图片尺寸和拆稿版本，保留备份并单独记录重建值的来源。缺少独立节点或证据冲突的单元继续留空。
-
-     旧版清单缺少 `ntype` 时，仅在新旧清单中单元类型与非空编号的组合均唯一、标题相同且草稿哈希一致时沿用已改稿。重建会保留自定义成稿文件名和已沿用单元的 `merge` 设置。
+     已改稿需要重建时，先按步骤 4 运行 `--preview`。核对清单中的自定义成稿文件名和单元的 `merge` 设置。
 
      默认 `--units-dir units`（源单元）。🔴 **门控强制到脚本层**：拼接前默认先跑源章
      `gate_units` 门控，任一源单元未改好即直接报错拒绝拼接。按 manifest 顺序读取全部源

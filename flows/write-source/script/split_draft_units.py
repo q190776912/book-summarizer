@@ -35,7 +35,8 @@ manifest 的单元序列 + 单元类型重建 ``---`` 分隔线。
 
 用法
 ----
-    python flows/write-source/script/split_draft_units.py <extract_dir> [ch ...] [--force]
+    python flows/write-source/script/split_draft_units.py <extract_dir> [ch ...] [--force --keep-done]
+    python flows/write-source/script/split_draft_units.py <extract_dir> [ch ...] --preview [--diff] [--json]
     # 不传 <ch> 即全部章；--force 覆盖已存在的 units 目录（否则已存在则跳过）
 输出
 ----
@@ -49,7 +50,6 @@ import re
 import tempfile
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
@@ -71,7 +71,11 @@ import data.book_structure.book_structure as _bs
 from data.book_structure.book_structure import (chapter_json_path, chapter_label, list_chapter_keys,
                                                 unit_dir_name)
 import render_draft as _rd
-from lib.unit_markers import marker_line_mismatch
+import draft_rebuild
+
+# 兼容使用旧拆稿脚本接口的清单核对工具。
+_done_keys = draft_rebuild.done_keys
+_load_done_index = draft_rebuild.load_done_index
 
 OUT_SUB = os.path.join(_ac.OUT_DIR_NAME, "units")     # book_structure/units
 
@@ -258,94 +262,6 @@ def _body_lines(lines):
     return out
 
 
-def _done_keys(recs):
-    """按文档顺序给每条单元记录分配身份键 ``(单元类型, 节点类型, 键, 同身份出现序号)``。
-
-    🔴 必须带 ``ntype`` + 出现序号：条目编号在多数教材里**按编号家族各自重启**，
-    同一章会出现单元类型与 ``key`` 全同、但节点类型不同的多个单元（``3.1-1`` 同时是
-    Definition / Theorem / Lemma / Example）。旧版只用 ``(type, key)``，撞键即「整桶
-    丢弃」，于是这些家族里**所有**已改好单元被静默打回 DRAFT——契约修正后重建 = 成批
-    销毁 agent 劳动（Lehmann《Elements of Large-Sample Theory》ch3 实测：49 个 DONE
-    只留住 29 个，其中 20 个正文源逐字节未变，纯属身份撞键误伤）。
-    身份漂移不会误保旧稿：调用方还要求「旧记录 hash == 新渲染 hash」（正文源逐字节
-    未变）才搬迁，对不上就保守回 DRAFT 重写。
-    """
-    cnt, out = {}, []
-    for u in recs:
-        base = (u.get("type"), u.get("ntype") or "", str(u.get("key")))
-        occ = cnt.get(base, 0)
-        cnt[base] = occ + 1
-        out.append(base + (occ,))
-    return out
-
-
-def _load_done_index(out_dir, new_units=None):
-    """旧 manifest → ``{身份键: 旧单元记录}``（身份键见 `_done_keys`）。
-
-    只登记首行确为 `DONE` 的单元——`DRAFT` 单元没有劳动可保护，重建本就是目的。
-    """
-    mpath = os.path.join(out_dir, "manifest.json")
-    folder = Path(out_dir)
-    if not folder.exists() or not any(folder.iterdir()):
-        return {}
-    try:
-        old = json.loads(Path(mpath).read_text(encoding="utf-8-sig"))
-        old_units = old["units"]
-        if not isinstance(old_units, list):
-            raise ValueError("units 必须为列表")
-        names = [u["file"] for u in old_units]
-        if any(not n or Path(n).name != n or not n.endswith(".md") for n in names):
-            raise ValueError("单元文件名异常")
-        if len(set(names)) != len(names) or set(names) != {f.name for f in folder.glob("*.md")}:
-            raise ValueError("清单与实际单元文件不一致")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise RuntimeError(f"{mpath} 无法安全重建已 DONE 单元，请先恢复清单和单元文件：{error}") from error
-    keys = _done_keys(old_units)
-    # 旧版清单没有 ntype。只有新旧两边的 (type, key) 均唯一、标题一致时，
-    # 才能为本次匹配推断节点类型。计数包含 DRAFT，以免误认同号的另一条。
-    # _write_units 仍须核对原稿 hash，且不修改旧清单。
-    if new_units is not None and any("ntype" not in u for u in old_units):
-        new_keys = _done_keys(new_units)
-        old_counts = Counter((t, key) for t, _, key, _ in keys)
-        new_counts = Counter((t, key) for t, _, key, _ in new_keys)
-        unique = {}
-        for k, u in zip(new_keys, new_units):
-            t, nt, key, _ = k
-            if (nt and key.strip() and u.get("key") is not None
-                    and old_counts[t, key] == new_counts[t, key] == 1):
-                unique[t, key] = (k, u.get("name") or "")
-        for i, (k, u) in enumerate(zip(keys, old_units)):
-            match = unique.get((k[0], k[2]))
-            if ("ntype" not in u and u.get("key") is not None and match
-                    and (u.get("name") or "") == match[1]):
-                keys[i] = match[0]
-    out, seen = {}, set()
-    for k, u in zip(keys, old_units):
-        fn = os.path.join(out_dir, u.get("file") or "")
-        text = Path(fn).read_text(encoding="utf-8-sig")
-        first = text.split("\n", 1)[0]
-        if not _is_done_first_line(first):
-            if not _DRAFT_RE.match(first):
-                raise RuntimeError(f"{fn} 单元标记无法识别，拒绝重建")
-            continue
-        if mismatch := marker_line_mismatch(first, u, "源"):
-            raise RuntimeError(f"{fn} {mismatch}，拒绝重建，请先核对文件与正文归属")
-        if not u.get("hash") or not isinstance(u["hash"], str):
-            raise RuntimeError(f"{fn} 缺少原稿哈希，拒绝重建")
-        if not re.fullmatch(r"[0-9a-f]{40}", u["hash"]):
-            raise RuntimeError(f"{fn} 原稿哈希格式错误，拒绝重建")
-        if k in out:
-            # 旧 manifest 自身身份重复（正常流程产不出，损坏账本才可能）：该键整桶丢弃。
-            seen.add(k)
-            continue
-        # 连正文一起读进内存：调用方随后可能整目录清空重建（--force），
-        # 届时旧文件已不在磁盘上。
-        out[k] = dict(u, _text=text)
-    for k in seen:
-        out.pop(k, None)
-    return out
-
-
 def _replace_unit_dir(src, dst):
     """Retry short Windows sharing conflicts without replacing a new destination."""
     delays = iter((0.025, 0.075, 0.2))
@@ -363,24 +279,36 @@ def _replace_unit_dir(src, dst):
             time.sleep(delay)
 
 
-def split_chapter(ext, ch_key, language, force=False, keep_done=False):
-    """拆分单章：产出 units/ch{N}/ 目录 + manifest.json。返回 manifest 路径。
+def _contract_exercises(node):
+    """覆盖集中编排、不会拆出单元的习题，防止保留单元与其撞号。"""
+    pending = [node]
+    while pending:
+        child = pending.pop()
+        if not isinstance(child, dict) or not isinstance(child.get("sub_sec", []), list):
+            raise ValueError("章节结构包含无效的 sub_sec 节点")
+        if child.get("type") in ("exercise", "problem"):
+            yield child
+        pending.extend(child.get("sub_sec", []))
 
-    `keep_done`（契约修正后重建单元用，见 main 的 --keep-done 说明）：正文源未变
-    的已改好单元原样保留，正文变了的照常回 DRAFT。
-    """
+
+def _prepare(ext, ch_key, language, keep_done):
+    ext = os.fspath(ext)
     cpath = chapter_json_path(ext, ch_key)
     if not os.path.exists(cpath):
-        raise SystemExit("[split_draft_units] 缺 %s——先跑 build_structure + attach_content。" % cpath)
-    with open(cpath, encoding="utf-8") as f:
+        raise RuntimeError("[split_draft_units] 缺 %s——先跑 build_structure + attach_content。" % cpath)
+    with open(cpath, encoding="utf-8-sig") as f:
         node = json.load(f)
+    if (not isinstance(node, dict) or str(node.get("key")) != str(ch_key)
+            or node.get("type") != "chapter" or not isinstance(node.get("sub_sec"), list)):
+        raise RuntimeError(f"{cpath} 章节结构或编号无效")
+    exercises = list(_contract_exercises(node))
     # 复用 render_draft 的图片上下文（figure_index 索引 + 图号标签 + 书根）
     _rd._FIGCTX.clear()
     fp = os.path.join(ext, "figure_index.json")
     try:
-        with open(fp, encoding="utf-8") as f:
+        with open(fp, encoding="utf-8-sig") as f:
             idx = json.load(f)
-    except Exception:
+    except FileNotFoundError:
         idx = []
     _rd._FIGCTX["index_by_basename"] = {
         os.path.basename(e.get("file") or ""): e
@@ -390,32 +318,62 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
     _rd._CTX["prev"] = "heading"
 
     units = _emit_units(node, language)
-    out_dir = os.path.join(ext, OUT_SUB, unit_dir_name(ch_key))
-    if not force and os.path.isdir(out_dir):
-        with os.scandir(out_dir) as entries:
-            if next(entries, None) is not None:
-                print("[split_draft_units] %s 已存在 units 目录，跳过（--force 覆盖）。" % chapter_label(ch_key))
-                return os.path.join(out_dir, "manifest.json")
-    # 先完整写完新目录，再切换。旧单元在同盘留底，写入失败不影响已改稿。
-    old = _load_done_index(out_dir, units if keep_done else None)
-    previous = Path(out_dir) / "manifest.json"
-    final_md = (json.loads(previous.read_text(encoding="utf-8-sig")).get("final_md", "")
-                if keep_done and previous.is_file() else "")
-    if old and not keep_done:
-        raise RuntimeError("已有 DONE 单元，请使用 --force --keep-done")
-    parent = Path(out_dir).parent
+    manifest = {"chapter_key": str(ch_key), "language": language, "final_md": "", "units": []}
+    drafts = {}
+    for i, u in enumerate(units, start=1):
+        fn = _unit_filename(i, u["type"], u["key"], u["name"])
+        body = "\n".join(_body_lines(u["lines"]))
+        rec = {
+            "id": "%04d" % i, "file": fn, "type": u["type"], "ntype": u.get("ntype") or "",
+            "key": u["key"], "name": u["name"], "tags": u.get("ntags") or [],
+            "images": u.get("nimages") or [], "content": u.get("ncontent") or 0,
+            "hash": _hash_text(body),
+        }
+        manifest["units"].append(rec)
+        text = DRAFT_MARK.format(**rec) + "\n" + body.rstrip() + "\n"
+        drafts[fn] = text.replace("\n", os.linesep).encode("utf-8")
+    folder = Path(ext) / OUT_SUB / unit_dir_name(ch_key)
+    return draft_rebuild.plan_rebuild(folder, manifest, drafts, keep_done, exercises)
+
+
+def preview_chapter(ext, ch_key, language):
+    """按 --force --keep-done 对账，无文件写入。"""
+    return _prepare(ext, ch_key, language, True)[2]
+
+
+def _guard(report, accepted):
+    if report["status"] == "blocked":
+        issues = [f"{r['file']} {r['reason']}" for r in report["details"] if r["action"] == "blocked"]
+        raise RuntimeError(f"{issues[0]} 等 {len(issues)} 项，拒绝重建")
+    if report["status"] == "review" and report["review_id"] not in accepted:
+        raise RuntimeError("重建会影响已完成单元，先用 --preview 核对；若已核对，请检查预览是否过期")
+
+
+def _commit(ext, plan):
+    before, output, report = plan
+    ch_key = report["chapter"]
+    out_dir = Path(ext) / OUT_SUB / unit_dir_name(ch_key)
+    parent = out_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".draft-", dir=parent) as tmp:
         staged = Path(tmp) / "units"
         staged.mkdir()
-        _write_units(staged, units, ch_key, language, old, keep_done, final_md)
+        for name, raw in output.items():
+            if raw is None:
+                (staged / name).mkdir()
+            else:
+                (staged / name).write_bytes(raw)
         backup = None
-        if os.path.isdir(out_dir):
+        if draft_rebuild.snapshot(out_dir) != before:
+            raise RuntimeError(f"{out_dir} 旧稿已变，请重新预览")
+        if out_dir.is_dir():
             backups = Path(ext) / "_draft_backups"
             backups.mkdir(exist_ok=True)
-            backup = Path(tempfile.mkdtemp(prefix=Path(out_dir).name + "-", dir=backups)) / "units"
+            backup = Path(tempfile.mkdtemp(prefix=out_dir.name + "-", dir=backups)) / "units"
             _replace_unit_dir(out_dir, backup)
         try:
+            if backup is not None and draft_rebuild.snapshot(backup) != before:
+                raise RuntimeError(f"{out_dir} 切换期间旧稿已变，请重新预览")
             _replace_unit_dir(staged, out_dir)
         except BaseException:
             if backup is not None:
@@ -425,116 +383,127 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
                     raise RuntimeError(f"草稿切换失败且未能恢复 {out_dir}，旧稿保留在 {backup}") from exc
             raise
     print(f"[split_draft_units] 已写入 {out_dir}" + (f"；旧稿备份 {backup}" if backup else ""))
-    return os.path.join(out_dir, "manifest.json")
+    return str(out_dir / "manifest.json")
 
 
-def _write_units(out_dir, units, ch_key, language, _done_idx, keep_done, final_md=""):
-    manifest = {
-        "chapter_key": str(ch_key),
-        "language": language,
-        "final_md": final_md,
-        "units": [],
-    }
-    kept = 0
-    new_keys = _done_keys(units)
-    for i, u in enumerate(units, start=1):
-        fn = _unit_filename(i, u["type"], u["key"], u["name"])
-        body = _body_lines(u["lines"])
-        h = _hash_text("\n".join(body))
-        mark = DRAFT_MARK.replace("DRAFT unit", "DONE unit").format(
-            id="%04d" % i, type=u["type"], key=u["key"], name=u["name"])
-        old_u = _done_idx.get(new_keys[i - 1]) if keep_done else None
-        if old_u and old_u.get("hash") == h:
-            # 🔴 正文源逐字节未变 ⇒ 该单元的已改好稿子仍然有效：原样搬迁（只换
-            # 文件名 / id），DONE 标记与正文一并保留，manifest 记回旧 hash。
-            # 源变了的（哪怕一个字符）走下面的正常 DRAFT 重写路径。
-            body_txt = "\n".join(old_u["_text"].split("\n")[1:]).rstrip()
-            with open(os.path.join(out_dir, fn), "w", encoding="utf-8") as f:
-                f.write(mark + "\n" + body_txt + "\n")
-            kept += 1
-            manifest["units"].append({
-                "id": "%04d" % i, "file": fn, "type": u["type"],
-                "ntype": u.get("ntype") or "", "key": u["key"],
-                "name": u["name"], "tags": u.get("ntags") or [],
-                "images": u.get("nimages") or [],
-                "content": u.get("ncontent") or 0, "hash": h,
-                **({"merge": old_u["merge"]} if "merge" in old_u else {})})
+def split_chapter(ext, ch_key, language, force=False, keep_done=False, *, accept_changes=None):
+    """已完成单元会退稿、移位或移除时，仅接受本章当前预览对应的 review_id。"""
+    folder = Path(ext) / OUT_SUB / unit_dir_name(ch_key)
+    if not force and folder.is_dir() and any(folder.iterdir()):
+        print(f"[split_draft_units] {chapter_label(ch_key)} 已存在 units 目录，跳过。")
+        return str(folder / "manifest.json")
+    plan = _prepare(ext, ch_key, language, keep_done)
+    _guard(plan[2], {accept_changes})
+    if accept_changes is not None and accept_changes != plan[2].get("review_id"):
+        raise RuntimeError("预览已过期，请重新核对")
+    return _commit(ext, plan)
+
+
+def _add_diffs(plan):
+    """按单元身份而非文件名对比，避免把新占用旧文件名的单元当作原文。"""
+    import difflib
+    before, output, report = plan
+    for item in report["details"]:
+        if item["action"] not in ("reset", "removed", "moved"):
             continue
-        text = DRAFT_MARK.format(id="%04d" % i, type=u["type"], key=u["key"],
-                                 name=u["name"]) + "\n" + "\n".join(body).rstrip() + "\n"
-        with open(os.path.join(out_dir, fn), "w", encoding="utf-8") as f:
-            f.write(text)
-        manifest["units"].append({
-            "id": "%04d" % i,
-            "file": fn,
-            "type": u["type"],
-            "ntype": u.get("ntype") or "",
-            "key": u["key"],
-            "name": u["name"],
-            "tags": u.get("ntags") or [],
-            "images": u.get("nimages") or [],
-            "content": u.get("ncontent") or 0,
-            "hash": h,
-        })
-    mpath = os.path.join(out_dir, "manifest.json")
-    with open(mpath, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-    print("[split_draft_units] %s -> %d units (%s)%s" % (
-        chapter_label(ch_key), len(units), out_dir,
-        " | 保留已改好单元 %d（正文源未变）" % kept if keep_done else ""))
-    return mpath
+        name, target = item["file"], item.get("target")
+        src = before[name].decode("utf-8-sig").splitlines()
+        dst = output[target].decode("utf-8-sig").splitlines() if target else []
+        item["diff"] = list(difflib.unified_diff(src, dst, fromfile=name,
+                                                  tofile=target or "/dev/null", lineterm=""))
 
 
-def _count_done(ext, keys):
-    """在任何一章动笔前，核实全部旧稿。"""
-    return sum(len(_load_done_index(os.path.join(ext, OUT_SUB, unit_dir_name(k))))
-               for k in keys)
+def _display(report):
+    labels = {"kept": "保留", "draft": "新草稿", "excluded": "保留排除习题",
+              "moved": "移位", "reset": "退回草稿", "removed": "移除", "blocked": "阻断"}
+    counts = "，".join(f"{labels[k]} {n}" for k, n in report["counts"].items())
+    print(f"[{chapter_label(report['chapter'])}] {report['status']} {counts}")
+    for item in report["details"]:
+        if item["action"] in ("moved", "reset", "removed", "blocked"):
+            print(f"  {item['file']}  {item['reason']}")
+            for line in item.get("diff", []):
+                print(line)
+    if "review_id" in report:
+        print(f"  核对上述变更后可加 --accept-changes {report['review_id']}")
 
 
 def main():
-    keep_done = "--keep-done" in sys.argv[1:]
-    argv = [a for a in sys.argv[1:] if a not in ("--force", "--keep-done")]
-    force = "--force" in sys.argv[1:]
-    if not argv:
-        print(__doc__)
-        return 2
-    ext = argv[0]
-    # 🔴 灌注 kind 注册表（Chapter/Appendix/Supplement 三分依赖 chapter_map 的显式 kind）
+    import argparse
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="拆分或预览源单元重建")
+    parser.add_argument("extract_dir")
+    parser.add_argument("chapters", nargs="*")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--keep-done", action="store_true")
+    parser.add_argument("--preview", "--dry-run", action="store_true",
+                        help="只读预览 --force --keep-done 的逐章影响")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出预览")
+    parser.add_argument("--diff", action="store_true", help="预览时显示受影响已改稿的逐行差异")
+    parser.add_argument("--accept-changes", action="append", default=[], metavar="REVIEW_ID",
+                        help="认可已核对的单章变更，可按章重复传入")
     try:
-        from data.book_structure.book_structure import prime_chapter_kinds
-        prime_chapter_kinds(ext)
-    except Exception:
-        pass
-    if not os.path.exists(os.path.join(ext, "_extraction_done.json")):
-        print("[split_draft_units] BLOCKED: 缺 _extraction_done.json（MM Repair 未完成）。")
+        args = parser.parse_intermixed_args()
+    except SystemExit as e:
+        return e.code
+    def fail(reason):
+        if args.json:
+            print(json.dumps({"chapters": [], "error": reason}, ensure_ascii=False))
+        else:
+            print(f"[split_draft_units] BLOCKED: {reason}")
         return 2
-    try:
-        chapters = [int(x) for x in argv[1:]]
-    except ValueError:
-        chapters = argv[1:]
-    keys = [k for k in list_chapter_keys(ext)
-            if not chapters or k in {str(c) for c in chapters}]
-    if not keys:
-        print("[split_draft_units] 无匹配的章节契约")
-        return 2
-    if force:
-        # 毁稿护栏：--force 且不带 --keep-done 会把已改好的单元一起打回 DRAFT。
-        # 契约修正后重建（Etingof 边界切带那类场景）必须显式带 --keep-done，
-        # 否则静默作废 agent 劳动 = 不可逆损失，宁可停下来问。
-        try:
-            n_done = _count_done(ext, keys)
-        except (OSError, RuntimeError, ValueError) as error:
-            print(f"[split_draft_units] BLOCKED: {error}")
-            return 2
-        if n_done and not keep_done:
-            print("[split_draft_units] BLOCKED: 目标章已有 %d 个 DONE 单元，"
-                  "--force 会全部打回 DRAFT。" % n_done)
-            print("  契约修正后重建请改用 `--force --keep-done`"
-                  "（正文源未变的 DONE 单元原样保留，源变了的回 DRAFT 重写）。")
-            return 2
+
+    if (args.json or args.diff) and not args.preview:
+        return fail("--json 和 --diff 仅用于 --preview")
+    if args.accept_changes and (args.preview or not (args.force and args.keep_done)):
+        return fail("--accept-changes 仅用于 --force --keep-done")
+    ext = args.extract_dir
+    _bs.reset_chapter_kinds()
+    _bs.prime_chapter_kinds(ext)
+    if not (Path(ext) / "_extraction_done.json").is_file():
+        return fail("缺 _extraction_done.json（MM Repair 未完成）。")
+    requested = {str(int(k)) if k.isdecimal() else k for k in args.chapters}
+    keys = [k for k in list_chapter_keys(ext) if not requested or k in requested]
+    if not keys or requested.difference(keys) or len(set(keys)) != len(keys):
+        return fail(f"章节契约不存在或章号冲突 {sorted(requested.difference(keys))}")
     language = _rd._book_language(ext)
-    for k in keys:
-        split_chapter(ext, k, language, force=force, keep_done=keep_done)
+    try:
+        if not args.force and not args.preview:
+            for k in keys:
+                split_chapter(ext, k, language, keep_done=args.keep_done)
+            return 0
+
+        # 先核对所有目标章。预览不建目录，不写备份，不更新门控状态。
+        plans = []
+        reports = []
+        for k in keys:
+            try:
+                plan = _prepare(ext, k, language, args.keep_done or args.preview)
+                if args.diff:
+                    _add_diffs(plan)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+                reports.append({"chapter": k, "status": "blocked", "counts": {"blocked": 1},
+                                "details": [{"action": "blocked", "file": unit_dir_name(k),
+                                             "reason": str(error)}]})
+            else:
+                plans.append(plan)
+                reports.append(plan[2])
+        if args.json:
+            print(json.dumps({"chapters": reports}, ensure_ascii=False))
+        else:
+            for report in reports:
+                _display(report)
+        if any(r["status"] == "blocked" for r in reports):
+            return 2
+        if args.preview:
+            return 0
+        accepted = set(args.accept_changes)
+        if accepted.difference(r.get("review_id") for r in reports):
+            raise RuntimeError("预览已过期或与目标章不符，请重新核对")
+        for report in reports:
+            _guard(report, accepted)
+        for plan in plans:
+            _commit(ext, plan)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return fail(str(error))
     return 0
 
 

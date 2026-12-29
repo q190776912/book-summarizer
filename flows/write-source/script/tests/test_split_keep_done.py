@@ -15,8 +15,11 @@ Both protections failing *open* is exactly what these tests forbid.
 Runs under stdlib unittest:
   python flows/write-source/script/tests/test_split_keep_done.py
 """
+import contextlib
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -45,6 +48,7 @@ def _unit(lines, utype="desc", key="D1", name="", ntype="description"):
 class Base(unittest.TestCase):
     def setUp(self):
         self.ext = tempfile.mkdtemp(prefix="bks_keepdone_")
+        self.addCleanup(shutil.rmtree, self.ext)
         os.makedirs(os.path.join(self.ext, "book_structure"))
         with open(os.path.join(self.ext, "_extraction_done.json"), "w") as f:
             json.dump({"ok": True}, f)
@@ -73,6 +77,14 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.dir_of(), fn), "w", encoding="utf-8") as f:
             f.write(first + "\n" + body + "\n")
 
+    def review_and_apply(self):
+        report = sdu.preview_chapter(self.ext, "1", "en")
+        self.assertEqual(report["status"], "review")
+        with self.assertRaisesRegex(RuntimeError, "preview"):
+            sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        return sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True,
+                                 accept_changes=report["review_id"])
+
 
 class TestDoneMarkPredicate(Base):
     def test_real_mark_recognized(self):
@@ -89,13 +101,14 @@ class TestDoneMarkPredicate(Base):
 
 
 class TestKeepDone(Base):
-    def legacy_manifest(self, units):
+    def legacy_manifest(self, units, excluded=True):
         self.emit(units)
         mp = Path(sdu.split_chapter(self.ext, "1", "en"))
         data = json.loads(mp.read_bytes())
         for u in data["units"]:
             u.pop("ntype")
-        data["units"][0]["merge"] = False
+        if excluded:
+            data["units"][0]["merge"] = False
         self.mark_done(data["units"][0]["file"], "旧版已改稿")
         mp.write_text(json.dumps(data), encoding="utf-8")
         return mp
@@ -115,15 +128,17 @@ class TestKeepDone(Base):
                 with patch.object(self, "ext", ext):
                     path = Path(ext) / "book_structure"
                     path.mkdir()
-                    (path / "ch1.json").write_text("{}", encoding="utf-8")
+                    (path / "ch1.json").write_text('{"key":"1","type":"chapter","sub_sec":[]}',
+                                                  encoding="utf-8")
                     key = "" if case == "empty_key" else "D1"
                     orig = _unit(["原稿"], key=key)
                     other = _unit(["原稿"], key=key, ntype="other", name="另一项")
-                    mp = self.legacy_manifest([orig, other] if case == "old_duplicate" else [orig])
+                    mp = self.legacy_manifest([orig, other] if case == "old_duplicate" else [orig],
+                                              excluded=False)
                     new = _unit(["变更" if case == "source" else "原稿"], key=key,
                                 name="改名" if case == "name" else "")
                     self.emit([new, other] if case == "new_duplicate" else [new])
-                    sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+                    self.review_and_apply()
                     for u in json.loads(mp.read_bytes())["units"]:
                         self.assertIn(" DRAFT unit:", self.read(u["file"]))
 
@@ -184,7 +199,7 @@ class TestKeepDone(Base):
         fn = self.first()
         self.mark_done(fn, "agent 改好的稿子")
         self.emit([_unit(["契约修正后的新正文"])])
-        sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        self.review_and_apply()
         txt = self.read(self.first())
         self.assertIn("DRAFT unit:", txt.splitlines()[0])
         self.assertIn("契约修正后的新正文", txt)
@@ -242,7 +257,7 @@ class TestKeepDone(Base):
         self.mark_done(recs[0]["file"], "甲的稿子")
         self.mark_done(recs[1]["file"], "乙的稿子")
         self.emit([_unit(["丙"], utype="item", key="1.1-1", ntype="example")] + units)
-        sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        self.review_and_apply()
         recs = json.load(open(os.path.join(self.dir_of(), "manifest.json"),
                               encoding="utf-8"))["units"]
         # 位置 0 是全新的丙（无旧稿）；位置 1/2 的旧稿源已错位 ⇒ 一律保守回 DRAFT
@@ -254,6 +269,222 @@ class TestKeepDone(Base):
         self.emit([_unit(["A"], key="D1")])
         sdu.split_chapter(self.ext, "1", "en", force=True)
         self.assertEqual(sdu._load_done_index(self.dir_of()), {})
+
+
+class TestRebuildPreview(Base):
+    def setUp(self):
+        super().setUp()
+        self.folder = Path(self.dir_of())
+        self.mp = self.folder / "manifest.json"
+        self.src = _unit(["A"])
+        self.ex = _unit(["B"], "exercise", "2-4", "Exercise 2.4", "exercise")
+
+    def cli(self, *args):
+        stream = io.StringIO()
+        with patch.object(sys, "argv", ["split", self.ext, *args]), contextlib.redirect_stdout(stream):
+            code = sdu.main()
+        return code, stream.getvalue()
+
+    def save(self, manifest):
+        self.mp.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def make_old(self, missing=True):
+        self.emit([self.src, self.ex])
+        sdu.split_chapter(self.ext, "1", "en")
+        data = json.loads(self.mp.read_bytes())
+        a, b = data["units"]
+        b.update(merge=False, legacy_field=42)
+        if missing:
+            b.pop("hash")
+        b.pop("ntype")
+        self.mark_done(a["file"], "已润色的说明")
+        self.mark_done(b["file"], "已润色的习题")
+        self.save(data)
+        self.emit([self.src])
+        return data
+
+    def tree(self):
+        return {p.relative_to(self.ext): p.read_bytes() if p.is_file() else None
+                for p in Path(self.ext).rglob("*")}
+
+    def test_preview_keeps_excluded_missing_hash_and_files_verbatim(self):
+        data = self.make_old()
+        a, b = data["units"]
+        unit = self.folder / b["file"]
+        original = b"\xef\xbb\xbf" + unit.read_bytes().rstrip() + b"  \r\n\r\n"
+        unit.write_bytes(original)
+        note = self.folder / "review.txt"
+        note.write_bytes(b"old")
+        src = self.folder / a["file"]
+        src.rename(self.folder / "custom.md")
+        a["file"] = "custom.md"
+        a["comment"] = "不要丢弃核对记录"
+        self.save(data)
+        before = self.tree()
+        code, response = self.cli("--preview", "--json", "1")
+        self.assertEqual(code, 0, response)
+        self.assertEqual(json.loads(response)["chapters"][0]["counts"], {"kept": 1, "excluded": 1})
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.cli("--force")[0], 2)
+        self.assertEqual(self.tree(), before)
+        for _ in range(2):
+            self.assertEqual(self.cli("--force", "--keep-done")[0], 0)
+            self.assertEqual(unit.read_bytes(), original)
+            self.assertEqual(note.read_bytes(), b"old")
+            rows = json.loads(self.mp.read_bytes())["units"]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1], b)
+            self.assertEqual(rows[0]["file"], "custom.md")
+            self.assertEqual(rows[0]["comment"], "不要丢弃核对记录")
+        backups = list((Path(self.ext) / "_draft_backups").glob("*/units"))
+        self.assertEqual(len(backups), 2)
+        self.assertTrue(all((d / b["file"]).read_bytes() == original for d in backups))
+
+    def test_same_exercise_in_contract_and_normalized_collision_stay_blocked(self):
+        data = self.make_old()
+        for key in ("2-4", "2.4", "unrelated"):
+            # 第三种情形中新单元占用了保留习题的 id。
+            self.emit([self.src, dict(self.ex, key=key)])
+            before = self.tree()
+            code, response = self.cli("--dry-run", "--json")
+            self.assertEqual(code, 2, response)
+            r = json.loads(response)["chapters"][0]
+            self.assertEqual(r["counts"]["blocked"], 1)
+            self.assertNotIn("review_id", r)
+            self.assertEqual(self.cli("--force", "--keep-done", "--accept-changes", "fake")[0], 2)
+            self.assertEqual(self.tree(), before)
+        self.assertNotIn("hash", data["units"][1])
+
+    def test_exclusion_never_bypasses_bad_markers_or_invalid_hashes(self):
+        data = self.make_old()
+        b = data["units"][1]
+        for change in ({"hash": "bad"}, {"merge": 0}, {"merge": True}, {"id": "other"}):
+            data["units"][1] = dict(b, **change)
+            self.save(data)
+            before = self.tree()
+            code, response = self.cli("--preview", "--json")
+            self.assertEqual(code, 2, response)
+            self.assertEqual(json.loads(response)["chapters"][0]["status"], "blocked")
+            self.assertEqual(self.tree(), before)
+
+    def test_hidden_exercise_and_invalid_contract_are_not_treated_as_absent(self):
+        self.make_old()
+        cp = Path(self.ext) / "book_structure" / "ch1.json"
+        ch = json.loads(cp.read_bytes())
+        hidden = {"type": "problem", "key": "2.4", "consolidated": True}
+        section = {"type": "section", "consolidated": True, "sub_sec": [hidden]}
+        for child in (hidden, section, None, {"sub_sec": "bad"}):
+            ch["sub_sec"] = [child]
+            cp.write_text(json.dumps(ch), encoding="utf-8")
+            before = self.tree()
+            rc, response = self.cli("--preview", "--json")
+            self.assertEqual(rc, 2, response)
+            self.assertEqual(json.loads(response)["chapters"][0]["status"], "blocked")
+            self.assertEqual(self.cli("--force", "--keep-done")[0], 2)
+            self.assertEqual(before, self.tree())
+
+    def test_collect_all_missing_active_hashes(self):
+        data = self.make_old()
+        for u in data["units"]:
+            u.update(merge=True, hash="")
+        self.save(data)
+        code, response = self.cli("--preview", "--json")
+        self.assertEqual(code, 2, response)
+        self.assertEqual(json.loads(response)["chapters"][0]["counts"]["blocked"], 2)
+
+    def test_diff_distinguishes_removed_unit_from_new_occupant_and_is_read_only(self):
+        data = self.make_old(missing=False)
+        data["units"][1]["merge"] = True
+        self.save(data)
+        self.emit([dict(self.src, lines=["改了原稿"]), _unit(["新位置"], key="D2")])
+        before = self.tree()
+        rc, response = self.cli("--preview", "--diff", "--json")
+        self.assertEqual(rc, 0, response)
+        r = json.loads(response)["chapters"][0]
+        items = {row["action"]: row for row in r["details"]}
+        self.assertIn("-已润色的说明", items["reset"]["diff"])
+        self.assertIn("+改了原稿", items["reset"]["diff"])
+        self.assertIn("-已润色的习题", items["removed"]["diff"])
+        self.assertNotIn("+新位置", items["removed"]["diff"])
+        self.assertEqual(self.cli("--force", "--keep-done")[0], 2)
+        self.assertEqual(self.cli("--diff", "--force")[0], 2)
+        self.assertEqual(before, self.tree())
+
+    def test_json_preview_unknown_chapter_fails_without_partial_result(self):
+        code, response = self.cli("--preview", "--json", "1", "404")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(response)["chapters"], [])
+        self.assertIn("404", json.loads(response)["error"])
+        self.assertFalse(self.folder.exists())
+
+    def test_explicit_reset_preserves_exclusion_and_refuses_stale_review(self):
+        data = self.make_old(missing=False)
+        self.emit([self.src, dict(self.ex, lines=["updated"])])
+        opt = ("--force", "--keep-done")
+        def preview():
+            code, response = self.cli("--preview", "--json")
+            self.assertEqual(code, 0, response)
+            r = json.loads(response)["chapters"][0]
+            self.assertEqual(r["counts"]["reset"], 1)
+            return r["review_id"]
+        first = preview()
+        self.assertEqual(self.cli(*opt)[0], 2)
+        self.mark_done(data["units"][1]["file"], "新改动")
+        second = preview()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.cli(*opt, "--accept-changes", first)[0], 2)
+        self.emit([self.src, dict(self.ex, lines=["updated again"])])
+        self.assertEqual(self.cli(*opt, "--accept-changes", second)[0], 2)
+        self.assertFalse((Path(self.ext) / "_draft_backups").exists())
+        self.assertEqual(self.cli(*opt, "--accept-changes", preview())[0], 0)
+        b = json.loads(self.mp.read_bytes())["units"][1]
+        self.assertIs(b["merge"], False)
+        self.assertIn(" DRAFT unit:", self.read(b["file"]))
+        self.assertIn("新改动", next((Path(self.ext) / "_draft_backups").glob(
+            "*/units/" + b["file"])).read_text(encoding="utf-8"))
+
+    def test_batch_preflight_never_writes_earlier_chapter_when_later_chapter_blocked(self):
+        self.make_old()
+        ch2 = Path(self.ext) / "book_structure" / "ch2.json"
+        ch2.write_text('{"type":"chapter","key":"2","sub_sec":[]}', encoding="utf-8")
+        second = Path(self.dir_of("2"))
+        second.mkdir()
+        (second / "manifest.json").write_text("{", encoding="utf-8")
+        before = self.tree()
+        for options in [("1", "2"), ("1", "404"), ("1", "--unknown")]:
+            code, _ = self.cli(*options, "--force", "--keep-done")
+            self.assertEqual(code, 2)
+            self.assertEqual(before, self.tree())
+
+    def test_changed_snapshot_after_planning_is_not_overwritten(self):
+        d = self.make_old()
+        plan = sdu._prepare(self.ext, "1", "en", True)
+        self.mark_done(d["units"][0]["file"], "后来修改")
+        before = self.tree()
+        with self.assertRaisesRegex(RuntimeError, "旧稿已变"):
+            sdu._commit(self.ext, plan)
+        self.assertEqual(before, self.tree())
+
+    def test_archive_is_preserved_but_never_reintroduced_as_a_unit(self):
+        self.make_old()
+        archive = self.folder / "_dropped"
+        (archive / "empty").mkdir(parents=True)
+        (archive / "old.md").write_bytes(b"unlisted historical note")
+        self.assertEqual(self.cli("--force", "--keep-done")[0], 0)
+        self.assertEqual((archive / "old.md").read_bytes(), b"unlisted historical note")
+        self.assertTrue((archive / "empty").is_dir())
+        self.assertNotIn("old.md", self.mp.read_text(encoding="utf-8"))
+
+    def test_link_inside_archive_blocks_even_an_approved_rebuild(self):
+        self.make_old()
+        archive = self.folder / "_dropped"
+        archive.mkdir()
+        (archive / "old.md").write_bytes(b"history")
+        original = Path.is_symlink
+        before = self.tree()
+        with patch.object(Path, "is_symlink", lambda p: p.name == "old.md" or original(p)):
+            self.assertEqual(self.cli("--force", "--keep-done")[0], 2)
+        self.assertEqual(before, self.tree())
 
 
 class TestForceGuard(Base):

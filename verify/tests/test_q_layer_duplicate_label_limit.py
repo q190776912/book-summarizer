@@ -110,5 +110,43 @@ class TestInventedDuplicateStillFlags(unittest.TestCase):
         self.assertEqual(inc, ["17"])
 
 
+class TestGlobalSectionLabels(unittest.TestCase):
+    def _walk(self, blocks, *, global_sections=True):
+        with tempfile.TemporaryDirectory() as ext:
+            _write_pages(ext, blocks)
+            folder = Path(ext, "book_structure")
+            folder.mkdir()
+            sections = [
+                dict(type="section", key=k, name=k + " " + title, page_start=p,
+                     page_end=p + 1, sub_sec=[])
+                for k, title, p in [("49", "可积方程组", 1), ("50", "作用量-角变量", 2),
+                                    ("51", "平均化", 3), ("52", "摄动的平均化", 4)]
+            ]
+            (folder / "ch10.json").write_text(
+                json.dumps({"type": "chapter", "sub_sec": sections}), encoding="utf-8")
+            src = SourceFormulaIndex(ext, build_formula_patterns(1, allow_bare=True),
+                                     False, set(), sections_global=global_sections)
+            src.build_sectioned(10, 1, len(blocks), ["49", "50", "51", "52"])
+            return src
+
+    def test_label_limit_uses_the_printed_section(self):
+        src = self._walk([[], ["(2)", "§50.作用量-角变量", "(2)"],
+                          ["$51．平均化"], ["S52.摄动的平均化"],
+                          ["(2)"], ["(2)"], ["(2)", "(2)"]])
+        self.assertEqual(src._label_pages[("49", "2")], {2})
+        self.assertEqual(src._label_pages[("50", "2")], {2})
+        self.assertEqual(src._label_pages[("52", "2")], {5, 6, 7})
+        self.assertEqual(src.label_limit("2", "52"), 3)
+
+    def test_heading_requires_next_key_exact_title_and_page(self):
+        for blocks in [[["§50.作用量-角变量"], ["(2)"]],
+                       [[], ["§50.作用量-角变量见下文", "(2)"]],
+                       [[], [], ["$51．平均化", "(2)"]]]:
+            with self.subTest(blocks=blocks):
+                self.assertEqual(self._walk(blocks)._sec_start_page, {"49": 1})
+        src = self._walk([[], ["§50.作用量-角变量", "(2)"]], global_sections=False)
+        self.assertEqual(src._sec_start_page, {"49": 1})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1008,6 +1008,21 @@ class SourceFormulaIndex:
                 # Bug #23b (Ross): starred-section headings OCR as "* 1.6 The
                 # Number of ..." — leading bullet glyphs defeat _HEAD_RE.
                 # Strip leading non-alphanumeric markers before matching.
+                # Global single-level sections can have a printed § read as
+                # "$" or "S". Require the actual heading block, its exact
+                # contract title and start page, and the next summary key.
+                # A page boundary alone cannot locate a mid-page section.
+                if (self._sections_global and ncomp == 1
+                        and cur + 1 < len(md_sections)
+                        and txt.lstrip().startswith(('§', '$', 'S'))):
+                    nxt = md_sections[cur + 1]
+                    heading = re.fullmatch(
+                        r'[§$S]\s*(\d+)\s*[.．]\s*(.+)', txt.strip())
+                    if (heading and heading[1] == nxt
+                            and self._sec_titles.get((nxt, pg))
+                            == re.sub(r'\s+', '', heading[2])):
+                        cur += 1
+                        self._sec_start_page.setdefault(nxt, pg)
                 _head_src = txt.strip().lstrip('*•·◦‣-–— \t')
                 _hm = _HEAD_RE.match(_head_src)
                 if _hm and len(txt.strip()) < 80 and _head_src[_hm.end():_hm.end() + 1] not in (')', '）', ',', '，', ';', '；'):
@@ -1458,6 +1473,7 @@ class SourceFormulaIndex:
         self._tail_exer_page = None
         self._tail_exer_anchor_y = None
         self._sec_ranges = {}
+        self._sec_titles = {}
         try:
             from data.book_structure.book_structure import chapter_json_path
             fp = chapter_json_path(self.extract_dir, ch)
@@ -1519,6 +1535,11 @@ class SourceFormulaIndex:
                         # `r(K)=√(1-2γ/K) (14)`，习题号列被当成书真相集 → 正文忠实
                         # `\tag` 止于 (13)，报 Q-LAYER FORMULA MISSING (14) 阻断。
                         self._sec_ranges[str(node['key'])] = (_p0, _pe)
+                        if self._sections_global:
+                            key = str(node['key'])
+                            title = str(node.get('name') or '').split(maxsplit=1)
+                            if len(title) == 2 and title[0] == key and key.isdecimal():
+                                self._sec_titles[key, _p0] = re.sub(r'\s+', '', title[1])
                     _pe = node.get('page_end')
                     _pe = _pe if isinstance(_pe, int) else (
                         _p0 if isinstance(_p0, int) else None)
@@ -1559,6 +1580,7 @@ class SourceFormulaIndex:
             self._tail_exer_page = None
             self._tail_exer_anchor_y = None
             self._sec_ranges = {}
+            self._sec_titles = {}
 
     def _locate_tail_anchor(self, ch, tail: Optional[int],
                             tail_names: Set[str]) -> Optional[float]:

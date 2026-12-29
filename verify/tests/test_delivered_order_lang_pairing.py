@@ -131,6 +131,30 @@ def test_chinese_merged_view_is_located_with_translated_units():
         assert "10.1" in probs[0] and "10.2" in probs[0]
 
 
+def test_local_reference_does_not_depend_on_a_unit_text_mismatch(tmp_path):
+    from types import SimpleNamespace
+    layer = _layer()
+    ext = _fake_book(str(tmp_path))
+    view = tmp_path / "._verify_merged_ch10_en.md"
+    first = "$$\na=b\\tag{10.1}\n$$\n\n$$\nb=c\n$$"
+    second = "$$\nc=d\\tag{10.3}\n$$\n\nSee equation (10.2)."
+    for n, text in enumerate([first, second], 1):
+        _write(os.path.join(ext, "book_structure", "units", "ch10", f"000{n}_item.md"), text)
+    _write(str(view), first + "\n\n" + second)
+    ctx = SimpleNamespace(ext_dir=ext, ch="10", md_file=str(view),
+                          config=SimpleNamespace(formula={"type": 2, "scope": 2}))
+
+    def errors():
+        result = layer.UnitOrderLayer().run(ctx)
+        return result.metadata["md_order_stats"].get("content_errors", [])
+
+    assert any("(10.2)" in e for e in errors())
+    ctx.config.formula["ignore"] = ["10.2"]
+    assert not errors()
+    ctx.config.formula = None
+    assert not errors()
+
+
 def test_english_merged_view_is_located_with_source_units():
     layer = _layer()
     with tempfile.TemporaryDirectory() as d:

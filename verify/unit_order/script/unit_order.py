@@ -50,6 +50,7 @@ from data.book_structure.book_structure import (
     chapter_json_path, unit_dir_name, prime_chapter_kinds)
 from lib.unit_markers import is_unit_marker_line
 from lib.unit_integrity import delivery_integrity
+from lib.equation_references import equation_references, reference_ignores
 from lib.unit_order import (check_delivered_order, check_unit_order,
                             md_block_occurrences, md_unit_positions, norm_text,
                             split_unmeasurable)
@@ -160,7 +161,8 @@ class UnitOrderLayer(VerifyLayer):
         problems = check_unit_order(contract, units) if (contract and units) else []
         md_problems, md_stats = [], _unmeasured_stats("contract-or-units-missing")
         if contract and units:
-            md_problems, md_stats = _delivered_order(ext, ctx.ch, ctx.md_file, contract)
+            formula = getattr(getattr(ctx, "config", None), "formula", None)
+            md_problems, md_stats = _delivered_order(ext, ctx.ch, ctx.md_file, contract, formula)
         return LayerResult(code=self.code, metadata={
             'unit_order_problems': problems,
             'md_order_problems': md_problems,
@@ -178,7 +180,7 @@ def _unmeasured_stats(reason):
             "expected": 0, "located": 0, "coverage": 0.0, "units_dir": None}
 
 
-def _delivered_order(ext, ch, md_file, contract):
+def _delivered_order(ext, ch, md_file, contract, formula=None):
     """按**文件路径**跑交付顺序复检（verify 层入口，`ctx.md_file` 已是合并视图）。"""
     try:
         with open(md_file, encoding="utf-8-sig") as f:
@@ -186,10 +188,10 @@ def _delivered_order(ext, ch, md_file, contract):
     except Exception as exc:
         # 判据跑不起来 ≠ 顺序没问题；与 B/P 层同口径 fail-closed。
         raise RuntimeError("U 层读取交付 md 失败: %s (%r)" % (md_file, exc)) from exc
-    return _delivered_order_text(ext, ch, md_text, _md_lang(md_file), contract)
+    return _delivered_order_text(ext, ch, md_text, _md_lang(md_file), contract, formula)
 
 
-def _delivered_order_text(ext, ch, md_text, lang, contract):
+def _delivered_order_text(ext, ch, md_text, lang, contract, formula=None):
     """交付 md **文本**自身顺序复检 → ``(problems, stats)``。
 
     ``lang``：本段文本的语种（cn/en/None），决定拿哪一侧单元目录正文去定位
@@ -236,7 +238,17 @@ def _delivered_order_text(ext, ch, md_text, lang, contract):
              "unmeasurable": len(um), "um_keys": [_label(i) for i in um],
              "ambiguous": len(ambig), "amb_keys": [_label(i) for i in ambig],
              "unlocated": [_label(i) for i in unloc]}
-    errors, review = delivery_integrity(m_units, raw, positions, md_text)
+    def original(unit):
+        # 仅在疑似术语漂移时读取同名源单元，不依赖两侧 manifest 顺序。
+        return _raw_bodies(_units_dir(ext, ch, "units"), [unit])[0]
+
+    errors, review = delivery_integrity(m_units, raw, positions, md_text,
+                                        read_original=original if sub == "units-translate" else None)
+    if formula:  # 与 Q 层共用已加载的公式配置，空配置不检查。
+        from data.book_structure.book_structure import chapter_label
+        ignored = reference_ignores(ext, chapter_label(ch), formula.get("ignore"))
+        for line, blocking, why in equation_references(md_text, ignored):
+            (errors if blocking else review).append(f"成稿 L{line} {why}")
     if errors or review:
         stats.update(content_errors=errors, content_review=review)
     if not expected_all:

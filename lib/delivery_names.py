@@ -29,9 +29,16 @@ def section_sort(number):
     return tuple(map(int, re.split(r"[.-]", number)))
 
 
-def merged_key(path):
+def delivery_key(path):
+    """Recognize the owning edition and chapter, including split section files."""
     lang, name = edition(path)
-    if not name.endswith(".md") or section_number(name):
+    if not name.lower().endswith(".md"):
         return None
     head = _HEAD.match(name[:-3])
     return (lang, head[1]) if head else None
+
+
+def merged_key(path):
+    if section_number(path):
+        return None
+    return delivery_key(path)

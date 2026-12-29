@@ -35,6 +35,24 @@ def _find(findings, section):
 
 
 class SectionBoundarySignalsTest(unittest.TestCase):
+    def test_two_distinct_equations_cross_printed_subheading(self):
+        title = "输出反馈静态解耦控制问题的补偿器的综合"
+        lines = ["## §13.5 " + title, "", "先引入相关概念和定义，并对性质进行讨论。" * 7,
+                 "", "**" + title + "**", "", "再讨论这一问题的应用。", "",
+                 "$$", r"x=y\tag{13.243}", "$$", "", "$$", r"y=z\tag{13.244}", "$$"]
+
+        def scan(labels):
+            rows = [(1, 300, "13.5 " + title), (2, 180, "679"), (2, 1200, title),
+                    (3, 180, "680")] + labels
+            ctx = PageCtx(blocks=[(p, y, norm_alnum(s), s) for p, y, s in rows])
+            return [r for r in scan_text(lines, ctx) if "runin_order" in r["kinds"]]
+
+        before = [(2, 700, "(13.243)"), (2, 900, "(13.244)")]
+        self.assertEqual(scan(before)[0]["severity"], "blocking")
+        self.assertFalse(scan(before[:1]))
+        self.assertFalse(scan(before + [(3, 900, "(13.243)")]))
+        self.assertFalse(scan([(2, 1500, "(13.243)"), (2, 1700, "(13.244)")]))
+
     def test_split_sentence_across_heading(self):
         lines = [
             "# Chapter 1",

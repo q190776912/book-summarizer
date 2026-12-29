@@ -92,7 +92,7 @@ from katex_heuristics import (
     _fence_looks_like_math,
 )
 from katex_render import run_render_check
-from check_mathjax import count_inline_dollars
+from check_mathjax import count_inline_dollars, display_context
 
 
 def check_display_math_closure(lines):
@@ -104,42 +104,12 @@ def check_display_math_closure(lines):
 
     Handles both standalone $$ delimiters and inline $$...content$$ patterns.
     """
-    in_math = False
-    in_bq_math = False
-    for line in lines:
-        s = line.strip()
-        # Strip escaped \$
-        s = s.replace('\\$', '')
-        # Count $$ occurrences (standalone delimiter or inline pair)
-        dq_count = s.count('$$')
-        if dq_count == 0:
-            continue
-        if dq_count % 2 == 1:
-            # Odd $$ count: toggles math state
-            if s.startswith('> $$') or (s.startswith('$$') and not s.startswith('>')):
-                if in_bq_math:
-                    in_bq_math = False
-                elif in_math:
-                    in_math = False
-                else:
-                    # Opening $$: determine if blockquote or plain
-                    if s.startswith('>'):
-                        in_bq_math = True
-                    else:
-                        in_math = True
-            else:
-                # Inline $$ with odd count (e.g. text $$formula) — toggle
-                if in_math:
-                    in_math = False
-                else:
-                    in_math = True
-        # Even $$ count: complete pairs, no state change needed
-    errors = []
-    if in_math:
-        errors.append('display math $$ opened but never closed (EOF reached)')
-    if in_bq_math:
-        errors.append('blockquote display math > $$ opened but never closed (EOF reached)')
-    return errors
+    _, opening = display_context(lines)
+    if opening is None:
+        return []
+    if lines[opening].lstrip().startswith(">"):
+        return ['blockquote display math > $$ opened but never closed (EOF reached)']
+    return ['display math $$ opened but never closed (EOF reached)']
 
 
 def process_file(path, fix):
@@ -459,6 +429,7 @@ def process_file(path, fix):
     # makes KaTeX render a literal underscore with NO subscript (msupsub lost)
     # — 120,076 subscripts were destroyed library-wide. Never re-enable these.
     # Keep Pass 1l (bold-parse-failure) — it checks prose `**` outside math.
+    errors.extend(find_bold_parse_failures(lines))
 
     # --- Pass 2c: unclosed display math ($$ not closed at EOF) ---
     errors.extend(check_display_math_closure(lines))

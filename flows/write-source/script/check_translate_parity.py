@@ -34,7 +34,8 @@
    间距、公式内翻译文字与句末标点，保留阶乘、比较符与重复次数。
 10. **行内公式内容**：检查译文新增的悬空运算符、对应公式中的上下标、关系、范数边界
     和丢失的条件。整式可以调序，译文可补明代词。拆分、合并等不能确定的差异用
-    --review-inline 另列复核，不计作已确认错误。
+    --review-inline 另列复核，不计作已确认错误。可对齐的算子参数、移位整数变动，
+    以及译文额外增加的多条显示公式与附近条目重叠时，直接报错。
 11. **首行标记 ↔ 本侧 manifest 脱账**（2026-09-28 Etingof 步骤6 教训）：单元首行
     `<!-- book-summarizer DONE unit: id=… type=… key=… name=… -->` 四个字段必须与**该单元在
     自己那侧 `manifest.json` 里的记录**逐字相同。第 1 项只比两侧 manifest 的字段，代理改
@@ -45,6 +46,8 @@
     正确箭头）。复位工具 `tools/sync_translate_markers.py`——它按**契约**裁决该修哪一侧
     （Robinson `ch3/0051` 的 manifest name 是 `3.6 Substitutions2`，契约与首行都对，
     无脑照 manifest 复位会把对的改成错的）。
+12. **译文完整性**：检查参与合并的正文是否空缺、习题是否截断、显著缩短的译文
+    是否与相邻正文重复。中文还核对可定位的无偏性、光滑性前提和特定统计术语。
 
 用法
 ----
@@ -85,6 +88,8 @@ import gate_units as _gate
 import check_unit_quality as _quality
 from check_mathjax import iter_math_fragments
 from lib.unit_markers import marker_manifest_mismatch
+from lib.translation_integrity import translation_problems
+from lib.unit_integrity import chapter_heading_issue
 from lib.translation_targets import targets, units_for
 from key_parse import COMBINED_LABEL_KINDS
 
@@ -327,6 +332,11 @@ _FENCE = re.compile(r"\\(?:\||[lr]?Vert\b)|\|")
 _VARIABLE = re.compile(r"(?:[a-zA-Z]|\\[A-Za-z]+)(?:[_^]\w)?")
 _SIMPLE_RHS = re.compile(r"-?(?:\d+(?:\.\d+)?|[a-zA-Z]|\\[A-Za-z]+)(?:[+-]\d+)?")
 _ORDINAL = re.compile(r"(.+)\^\{(?:\\(?:mathrm|text)\{th\}|th)\}")
+_NAMED_CALL = re.compile(r"\\(?:operatorname|mathrm)\{([a-zA-Z]+)\}\(([a-zA-Z])\)")
+_SHIFT = re.compile(r"\[([+-]?\d+)\]")
+_MAP_ARROW = re.compile(
+    r"\\(?:(?:stackrel|overset)\{(?:\\[a-zA-Z]+|[a-zA-Z])\}\{\\(?:long)?rightarrow\}"
+    r"|xrightarrow\{(?:\\[a-zA-Z]+|[a-zA-Z])\}|(?:(?:long)?rightarrow|to)(?![a-zA-Z]))\s*")
 _SIGN = {">": r"正(?:数|的)?|大于\s*0|positive", "<": r"负(?:数|的)?|小于\s*0|negative",
          "=": r"零|0|zero", r"\ne": r"非零|不为\s*0|nonzero"}
 
@@ -373,6 +383,20 @@ def _inline_change(a, b):
     """只判定可定位到同一主体的变动。拆分、合并和复杂改述另列复核。"""
     if a == b:
         return None
+    calls = [_NAMED_CALL.fullmatch(x) for x in (a, b)]
+    if all(calls) and calls[0][1] == calls[1][1] and calls[0][2] != calls[1][2]:
+        return "算子参数"
+    # 同一串映射可加箭头标注。仅为了比较移位而折叠标注，不能用来抵消原式。
+    if "[" in a and "[" in b:
+        def map_shape(expr):
+            # 箭头后的控制词分隔空格有时因标注的大括号消失，不能连带合并相邻字母。
+            expr = _MAP_ARROW.sub("→", expr).replace(r"\mathrm{", r"\operatorname{")
+            return _SHIFT.sub("[]", expr)
+        left, right = _SHIFT.findall(a), _SHIFT.findall(b)
+        if (len(left) == len(right) == 1
+                and left[0].lstrip("+") != right[0].lstrip("+")
+                and map_shape(a) == map_shape(b)):
+            return "方括号内整数或移位符号"
     if _FENCE.sub("", a) == _FENCE.sub("", b):
         return "范数或绝对值边界"
     if a.rstrip("!") == b.rstrip("!"):
@@ -552,7 +576,7 @@ def _inline_deltas(source, target, src_body, tr_body, fname, review):
     return []
 
 
-def _math_content_problems(src_body, tr_body, fname, *, review=None):
+def _math_content_problems(src_body, tr_body, fname, *, review=None, extra_displays=None):
     """判据 9/10。每个完整译式只能抵扣一次。保留原始公式作为诊断证据。"""
     out = []
     src_inline, tr_inline = _inline_pairs(src_body), _inline_pairs(tr_body)
@@ -619,10 +643,32 @@ def _math_content_problems(src_body, tr_body, fname, *, review=None):
                     and any(lhs + op + rhs in source_keys for op in opposite.get(match[0], ()))):
                 out.append(f"单元 {fname} 译文新增与源文矛盾的显示公式：{raw}")
                 continue
+        if extra_displays is not None and key:
+            extra_displays.append(key)
         if review is not None:
             review.append(f"单元 {fname} 译文额外显示公式需复核：{raw}")
     out.extend(_inline_deltas(src_inline, available, src_body, tr_body, fname, review))
     return out
+
+
+def _borrowed_displays(records, extras):
+    """未被本单元源文解释的一组新增公式，又在相邻条目出现。"""
+    errors = []
+    for i, (unit, _, _) in enumerate(records):
+        keys = set(extras.get(unit["file"], ()))
+        if not keys:
+            continue
+        # 标题壳不占邻居名额。允许跨过一条引言。
+        for j in range(max(0, i-2), min(len(records), i+3)):
+            if j == i:
+                continue
+            other, _, body = records[j]
+            repeated = keys.intersection(_inline_key(k[2:-2]) for k, _ in _norm_display_pairs(body))
+            if len(repeated) >= 2 or (len(keys) >= 2 and any(len(k) >= 40 for k in repeated)):
+                errors.append(f"单元 {unit['file']} 译文新增多条显示公式，和 {other['file']} "
+                              f"重复，疑似跨单元收录：{max(repeated, key=lambda s: (len(s), s))[:90]}")
+                break
+    return errors
 
 
 def _labels(body, *, exercise_key=None, numbered_set=False, proof_refs=None):
@@ -818,6 +864,8 @@ def _check_target(ext, ch_key, src_dir, lang, *, review=None):
     # 1) 单元配对 + 字段一致（判据本体 = `pair_units`，负向测试见其文档）
     _pair_problems, pairs = pair_units(su, tu)
     problems.extend(_pair_problems)
+    translated = []
+    extra_displays = defaultdict(list)
 
     for a, b in pairs:
         sp = os.path.join(src_dir, a["file"])
@@ -829,8 +877,22 @@ def _check_target(ext, ch_key, src_dir, lang, *, review=None):
             problems.append(f"{b['file']} 译文尚未完成")
         sb, tb = _read_body(sp), _read_body(tp)
         utype = a.get("type")
+        if utype == "chapter" and a.get("merge") is not False and b.get("merge") is not False:
+            for label, text in (("源", sb), ("译", tb)):
+                if issue := chapter_heading_issue(text, ch_key):
+                    problems.append(f"单元 {a['file']} {label}文{issue}")
+            def introduction(text):
+                tail = text.strip().partition("\n")[2]
+                return "\n".join(line for line in tail.splitlines()
+                                 if not line.strip().startswith(("#", "---")))
+            source_intro, target_intro = introduction(sb), introduction(tb)
+            if _has_prose(source_intro) and not _has_prose(target_intro):
+                problems.append(f"单元 {a['file']} 译文章标题后的导言缺失")
+        if (a.get("merge") is not False and b.get("merge") is not False
+                and utype in ("item", "exercise", "desc")):
+            translated.append((a, sb, tb))
 
-        # 12) 首行标记 ↔ 本侧 manifest 记录（两侧各判一次；判据理由见 marker_manifest_mismatch）
+        # 11) 首行标记 ↔ 本侧 manifest 记录（两侧各判一次；判据理由见 marker_manifest_mismatch）
         for _rec, _p, _side in ((a, sp, "源"), (b, tp, "译")):
             _mm = marker_manifest_mismatch(_p, _rec, _side)
             if _mm:
@@ -854,7 +916,8 @@ def _check_target(ext, ch_key, src_dir, lang, *, review=None):
                 problems.append("单元 %s 未翻译：%s" % (a["file"], p))
 
         # 9) / 10) 公式内容对账（纯函数，判据与负向测试见 _math_content_problems）
-        problems.extend(_math_content_problems(sb, tb, a["file"], review=review))
+        problems.extend(_math_content_problems(sb, tb, a["file"], review=review,
+                                               extra_displays=extra_displays[a["file"]]))
 
         # 2) \tag 一致
         st, tt = _collect(sb, _TAG_RE), _collect(tb, _TAG_RE)
@@ -900,6 +963,8 @@ def _check_target(ext, ch_key, src_dir, lang, *, review=None):
             problems.append("单元 %s 源单元已被修改（派生后漂移）——须按单向修复规则"
                             "先定稿源单元，再重新派生/同步翻译单元" % a["file"])
 
+    problems.extend(translation_problems(translated, lang))
+    problems.extend(_borrowed_displays(translated, extra_displays))
     if problems:
         return False, problems
     return True, ["%s 翻译同构通过：%d 个单元（tag / 图 / 节号 / 条目号 / 无漂移）"

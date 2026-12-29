@@ -32,7 +32,8 @@ import lib.boot as _boot
 _boot.setup()
 
 from check_translate_parity import (
-    _math_content_problems, _norm_display_blocks, _strip_text_bodies)
+    _borrowed_displays, _math_content_problems, _norm_display_blocks, _strip_text_bodies)
+from lib.translation_integrity import translation_problems
 
 SRC_0014 = (
     "**Definition 1.8**: A homomorphism of algebras $f : A \\to B$ is a linear map "
@@ -42,6 +43,67 @@ SRC_0014 = (
 
 def _hits(src, tr):
     return _math_content_problems(src, tr, "0014_item_x.md")
+
+
+def test_changed_argument_and_signed_shift_even_with_labelled_maps():
+    assert _hits(r"$\operatorname{Ker}(f)$", r"$\mathrm{Ker}(g)$")
+    assert not _hits(r"$\operatorname{Ker}(f)$", r"$\mathrm{Ker}(f)$")
+    for arrow in (r"\to ", r"\rightarrow "):
+        for gap in ("", " "):
+            assert _hits("$X" + arrow + "Y[1]$", r"$X\xrightarrow{f}" + gap + "Y[-1]$")
+            assert not _hits("$X" + arrow + "Y[1]$", r"$X\xrightarrow{f}" + gap + "Y[1]$")
+    assert _hits(r"If $\operatorname{Tot}(A)$ vanishes.", r"若 $\operatorname{ T o t }(C)$ 消失。")
+    a = r"$\ker(f)[1]\to\operatorname{cone}(f)\to\operatorname{coker}(f)$"
+    b = (r"$\ker(f)[- 1]\stackrel{\partial}{\longrightarrow}\mathrm{cone}(f)"
+         r"\stackrel{\beta}{\longrightarrow}\mathrm{coker}(f)$")
+    assert any("移位" in e for e in _hits(a, b))
+    assert not _hits(a, b.replace("- 1", "1"))
+    assert not _hits("$A[+1]$", "$A[1]$")
+    assert not _hits(r"$\operatorname{Tot}(A)$ and $\operatorname{Tot}(B)$",
+                     r"$\operatorname{Tot}(B)$ 与 $\operatorname{Tot}(A)$")
+
+
+def test_adjacent_extra_displays_need_more_than_a_single_restated_formula():
+    extra = []
+    x = "$$\na=b\n$$\n\n$$\nc=d\n$$"
+    assert not _math_content_problems("Test", x, "a", extra_displays=extra)
+    pair = [({"file": "a"}, "Test", x), ({"file": "b"}, x, x)]
+    assert _borrowed_displays(pair, {"a": extra})
+    assert not _borrowed_displays(pair, {"a": extra[:1]})
+    assert not _borrowed_displays(pair, {"a": []})
+
+
+def test_conditions_are_checked_in_statements_and_in_the_correct_language():
+    def check(src, tr, lang="cn"):
+        return translation_problems([({"file": "a", "type": "item"}, src, tr)], lang)
+    src = "**Theorem 2.1** If $R$ is smooth over $k$, the map is an isomorphism."
+    assert check(src, "**定理** 设 $R$ 为 $k$ 代数。\n> **证明**：使用光滑性。")
+    assert not check(src, "若 $R$ 在 $k$ 上光滑，则该映射是同构。")
+    assert not check(src, src, "en")
+    assert check("For any unbiased estimator $T$ of $x$", "对 $x$ 的任一估计量 $T$")
+    assert not check("For any unbiased estimator $T$", "对任一无偏估计量 $T$")
+    assert check("The uniformity of the UMVU result.", "UMVU 结论的相合性。")
+    assert not check("The consistency of this UMVU estimator.", "UMVU 估计量的相合性。")
+
+
+def test_exercise_truncated_but_merged_subparts_allowed():
+    ex = {"file": "a", "type": "exercise"}
+    src = "Apply the theorem.\n(a) Show one part.\n(b) Show another.\n(c) Finish."
+    def check(tr):
+        return translation_problems([(ex, src, tr)], "cn")
+    assert check("请通过对定理")
+    assert check("证明。")
+    assert not check("（a）甲（b）乙（c）丙")
+    assert not check("（1）甲（2）乙（3）丙")
+    assert not check("(a)甲 (b)乙 (c)丙")
+
+
+def test_short_translation_must_also_duplicate_its_neighbor():
+    intro = "本节给出非自治系统的两种定义，以及斜积流形式和过程形式所对应的方法。"
+    units = [({"file": "1", "type": "desc"}, "Introduction. " * 55, intro),
+             ({"file": "2", "type": "desc"}, "Other text.", intro.replace("过程", "过程 (process)"))]
+    assert translation_problems(units, "cn")
+    assert not translation_problems(units[:1], "cn")
 
 
 def test_inline_power_base_change():

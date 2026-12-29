@@ -335,7 +335,10 @@ def label_prefix(caption, labels):
         rx = u"\\s*".join(re.escape(c) for c in lab if not c.isspace())
         m = re.match(u"^\\s*" + rx + u"\\.?", cap, re.I)
         if m:
-            return lab + (u"." if m.group(0).endswith(u".") else u"")
+            # 配置可直接声明 "Fig."，仅补上实际题注中多出的句点。
+            if m.group(0).endswith(u".") and not lab.rstrip().endswith(u"."):
+                return lab + u"."
+            return lab
     has_cjk = bool(CJK.search(cap))
     for lab in [str(x) for x in (labels or [])]:
         if lab and not lab.isspace() and bool(CJK.search(lab)) == has_cjk:

@@ -61,10 +61,15 @@ def marker_manifest_mismatch(path, rec, side):
     同轮给复位工具补上 `name` 双侧裁定（首行在契约账上而 manifest 不在时禁止复位）。
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             line = f.readline().rstrip("\r\n")
     except OSError as e:
         return "%s侧首行读取失败：%s" % (side, e)
+    return marker_line_mismatch(line, rec, side)
+
+
+def marker_line_mismatch(line, rec, side):
+    """比较已经读入的首行，重建时必须与待保留的正文来自同一次读取。"""
     m = MARKER_RE.match(line)
     if not m:
         return "%s侧首行不可解析（不是 `<!-- book-summarizer DONE unit: ... -->`）：%r" % (

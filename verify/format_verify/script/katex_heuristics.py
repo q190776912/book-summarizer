@@ -18,7 +18,8 @@ import os, sys
 
 import re
 import html
-from check_mathjax import mask_inline_literals
+import warnings
+from check_mathjax import display_context, mask_inline_literals
 
 BAD_MACRO_PATTERNS = [
     (r'\\bigl\(\s*\\(sup|inf)\s*\\\{', r'\bigl(\sup\{ / \bigl(\inf\{ — KaTeX 不支持，改用 \sup\{ 或 \bigl(\sup_{…}'),
@@ -598,33 +599,7 @@ def find_emphasis_math_errors(lines):
 #   与真实渲染一致），排除代码块 / 原始 HTML / `(**)` 案例标号 / `**数字` 难度
 #   星标（Rosen 印刷原样）。命中后再逐行单独渲染复核，只报真凶行。
 # 修法：闭合侧 `**` 后补空格 / 开启侧 `**` 前补空格 / 去掉开启 `**` 后多余空格；
-#   正文内 `A*` 转义为 `A\*`。全部经「字面 `**` 计数下降」贪心验证。
-
-_EM_DISPLAY_CACHE = {}
-
-
-def _em_display_math_lines(lines):
-    key = id(lines)
-    if key in _EM_DISPLAY_CACHE:
-        return _EM_DISPLAY_CACHE[key]
-    inside = set()
-    state = False
-    for i, ln in enumerate(lines):
-        core = re.sub(r'^(?:>\s*)+', '', ln.strip())
-        f = core.count('$$')
-        if f:
-            if f % 2 == 1:
-                if state:
-                    state = False
-                else:
-                    state = True
-                    inside.add(i)
-            continue
-        if state:
-            inside.add(i)
-    _EM_DISPLAY_CACHE[key] = inside
-    return inside
-
+#   正文内 `A*` 转义为 `A\*`。仅在临时副本上验证渲染结果，不自动改稿。
 
 def _em_mask_math_bp(line):
     """Boundary-preserving math mask: first-char + Mk + last-char."""
@@ -662,12 +637,20 @@ def _em_paragraphs(lines):
 
 def _em_literal_bold(src):
     r = _EM_MD.render(src)
-    if '<pre>' in r or '<code>' in r:
-        return False
-    return '**' in html.unescape(_EM_TAG_RE.sub('', r))
+    # Do not interpret literal examples as broken markup. Inline code on
+    # the same line must not suppress a real failure elsewhere in the text.
+    visible = re.sub(r'<(?:pre|code)\b[^>]*>.*?</(?:pre|code)>', '', r, flags=re.S)
+    if '**' in html.unescape(_EM_TAG_RE.sub('', visible)):
+        return True
+    # A single unescaped star in a term such as A* can consume one of the
+    # closing markers. No literal ** remains. Verify by rendering a copy.
+    if '<em>' in visible and '**' in src:
+        escaped = re.sub(r'(?<=\w)\*(?![\w*])', r'\\*', src)
+        return escaped != src and _EM_MD.render(escaped).count('<strong>') > r.count('<strong>')
+    return False
 
 
-_EM_HTML_RE = re.compile(r'<(?:img|figure|table|div|span)\b')
+_EM_HTML_RE = re.compile(r'^\s*(?:>\s*)*<(?:figure|table|div)\b', re.I)
 _EM_CASE_LABEL_RE = re.compile(r'\(\*\*\)')
 # difficulty-marker lines: every `**` is immediately followed by a digit
 # (Rosen prints **27. as a difficulty star — faithful, not a bold marker)
@@ -675,16 +658,18 @@ _EM_ALL_DIFMARK_RE = re.compile(r'^(?:[^*]|\*\*(?=\d))*\*\*\d[^*]*(?:\*\*\d[^*]*
 
 
 def find_bold_parse_failures(lines):
-    """Pass 1l: flag lines whose `**` bold marker fails to parse and renders
-    as literal text. Returns [] when markdown-it is unavailable."""
+    """Pass 1l: flag literal markers and accidental emphasis in bold terms."""
+    if not any('**' in ln for ln in lines):
+        return []
     if _EM_MD is None:
+        warnings.warn("缺少 markdown-it-py，已跳过 Markdown 粗体渲染检查", RuntimeWarning)
         return []
     # readlines() keeps a trailing '\n' per line; re-joining them for
     # paragraph rendering would insert blank lines between every pair,
     # splitting multi-line bold pairs and producing false failures.
     # Normalize line endings up front.
     lines = [x.rstrip('\r\n') for x in lines]
-    disp = _em_display_math_lines(lines)
+    disp, _ = display_context(lines)
     errs = []
     for start, para in _em_paragraphs(lines):
         idxs = [start + k for k, _ in enumerate(para)]
@@ -695,10 +680,12 @@ def find_bold_parse_failures(lines):
             ln = para[j]
             if _EM_HTML_RE.search(ln):
                 continue
-            ml = _em_mask_math_bp(ln)
+            # Backticks are punctuation. A space here would make **`code` fail.
+            prose = mask_inline_literals(ln, code="`code`")
+            ml = _EM_CASE_LABEL_RE.sub('(case)', _em_mask_math_bp(prose))
+            # A deliberately escaped literal ** is allowed next to real bold.
+            ml = re.sub(r'(?<!\\)(?:\\\*){2,}', '∗∗', ml)
             if '**' not in ml:
-                continue
-            if _EM_CASE_LABEL_RE.search(ml):
                 continue
             if _EM_ALL_DIFMARK_RE.match(ml):
                 continue        # `**` 只作 `**数字` 难度星标（印刷原样）
@@ -711,9 +698,8 @@ def find_bold_parse_failures(lines):
         for gi, ln, ml in cand:
             if _em_literal_bold(ml):    # per-line re-check: culprit only
                 errs.append(
-                    f'line {gi}: bold marker `**` fails to parse and renders '
-                    f'as literal text (Markdown emphasis flanking) — check '
-                    f'opening/closing `**` spacing around CJK/punctuation')
+                    f'line {gi + 1}: bold marker `**` fails to parse — check '
+                    f'marker spacing and escape literal stars in prose (e.g. A\\*)')
     return errs
 
 

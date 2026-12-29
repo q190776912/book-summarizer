@@ -99,6 +99,57 @@ def test_fixed_bold_with_spaces_is_clean():
     assert _bold_errs(line) == []
 
 
+def test_partially_escaped_search_term_loses_strong_even_without_literal_double_star():
+    broken = r"最重要的例子是 **A\* 搜索（A* search）**（读作 A star）。"
+    assert _bold_errs("first\n\n" + broken)[0].startswith("line 3:")
+    assert _bold_errs("**Algorithm A* search**")
+    assert not _bold_errs(broken.replace("A* search", r"A\* search"))
+    assert not _bold_errs(r"**Dual $T^*x_i$ and $F^*y_j$**")
+    assert not _bold_errs("**Correct *nested* emphasis**")
+    assert not _bold_errs("```md\n" + broken + "\n```")
+    assert not _bold_errs("`**A* search**`")
+    assert not _bold_errs(r"**Python** 用 \*\* 表示幂运算。")
+    assert _bold_errs("参见 **A*、Dijkstra 算法** 的证明。")
+    assert _bold_errs("参见 **A*（启发式）算法** 的证明。")
+    assert _bold_errs("**命题：**当 $A$ 可逆时，由 (**) 立即得到。")
+    assert _bold_errs("**命题：**当 $A$ 可逆时，参见 <span>附录</span>。")
+
+
+def test_missing_renderer_reports_skipped_bold_check(monkeypatch):
+    monkeypatch.setitem(find_bold_parse_failures.__globals__, "_EM_MD", None)
+    with pytest.warns(RuntimeWarning, match="markdown-it-py"):
+        assert not _bold_errs("**A* search**")
+
+
+@pytest.mark.parametrize("literal", ["`$$`", "``$$``", r"\$\$", "$x$$y$", "~~~\n$$\n~~~"])
+def test_literal_dollars_never_hide_bad_bold(literal):
+    from check_katex import check_display_math_closure
+    body = literal + "\n\nUse **A* search** to find a path.\n\n" + literal
+    failures = _bold_errs(body)
+    assert len(failures) == 1 and failures[0].startswith(f"line {literal.count(chr(10)) + 3}:")
+    assert not check_display_math_closure(literal.splitlines())
+    assert check_display_math_closure((literal + "\n\n> $$\n> x=y").splitlines())
+    assert not _bold_errs(literal + "\n\n> $$\n> x**2\n> $$")
+    assert not _bold_errs("**`lpm` 程序。** 它可以求解线性规划。")
+    assert _bold_errs("Use `$$` in **A* search** and end with `$$`.")
+
+
+def test_bold_is_checked_in_unit_and_delivery(tmp_path, monkeypatch, capsys):
+    import lib.boot as boot
+    boot.setup()
+    import check_katex
+    import check_unit_quality
+    monkeypatch.setattr(check_katex, "run_render_check", lambda _: [])
+    path = tmp_path / "example.md"
+    for term, valid in [("A*", False), (r"A\*", True)]:
+        line = f"Use **{term} search** to find a path."
+        path.write_text(line, encoding="utf8")
+        errors = check_unit_quality.check_body("desc", "", line)[1]
+        assert any("bold marker" in e for e in errors) != valid
+        assert check_katex.process_file(str(path), False) is valid
+        assert ("bold marker" in capsys.readouterr().out) != valid
+
+
 def test_print_double_star_difficulty_marker_is_not_flagged():
     # Rosen prints **27. as a difficulty marker — faithful, not a defect.
     line = '**27. Find the crossing numbers of each of these nonplanar graphs. a) $K_5$ b) $K_6$.'

@@ -24,6 +24,24 @@ LABEL = "条目编号不一致"
 
 
 @pytest.mark.parametrize("kind, source, target, reason", [
+    ("desc", "Match sample quantities against their population analogues.",
+     "将样本量与总体量相等。", "sample quantities"),
+    ("desc", "Match sample quantities against their population analogues.",
+     "将样本统计量与相应的总体矩配对。", None),
+    ("desc", "Compare sample size and population size.", "比较样本量与总体量。", None),
+    ("desc", "Match sample quantities to their population analogues. The sample size is fixed.",
+     "将样本量与总体量相等。样本容量固定。", "sample quantities"),
+    ("desc", "The sample size is fixed. Match sample quantities to their population analogues.",
+     "样本容量固定。将样本量与总体量相等。", "sample quantities"),
+    ("desc", "The sample size is fixed. Match sample quantities to their population analogues.",
+     "样本容量固定，将样本量与总体量相等。", "sample quantities"),
+    ("desc", "Match sample quantities to population quantities. Compare sample size and population size.",
+     "用样本统计量匹配总体矩。比较样本量与总体量。", None),
+    ("exercise", "**Exercise 1.** Apply the following theorem.\n(a) Compute.\n(b) Prove.",
+     "**习题 1.** 通过对定理", "未找到习题分项"),
+    ("desc", "For any unbiased estimator $T$ of $x$.", "对 $x$ 的任一估计量 $T$。", "无偏条件"),
+    ("desc", "For any unbiased estimator $T$ of $x$.", "对 $x$ 的任一无偏估计量 $T$。", None),
+    ("desc", r"If $\operatorname{Tot}(A)$ vanishes.", r"若 $\operatorname{Tot}(C)$ 消失。", "算子参数"),
     ("desc", "Let $x=y$.", "设 $x=y^2$。", INLINE),
     ("desc", r"At \$5 it weighs $x_i$.", r"单价 \$5，重量为 $x_j$。", INLINE),
     ("desc", r"After `$50` take $x_i$.", r"在 `$50` 后取 $x_j$。", INLINE),
@@ -39,6 +57,10 @@ LABEL = "条目编号不一致"
     ("desc", block("x=y."), block("x=y,"), None),
     ("desc", block("x>y"), block("x<y"), DISPLAY),
     ("section", "## § Rings and Ring Homomorphisms", "## § 环与环同态", None),
+    ("chapter", "# Chapter 1: Groups", "# 第 2 章 群", "标题章号"),
+    ("chapter", "# Chapter 1: Groups\n\nAll groups here are finite.", "# 第 1 章 群", "导言缺失"),
+    ("chapter", "# Chapter 1: Groups\n\nAll groups here are finite.",
+     "# 第 1 章 群\n\n本章只讨论有限群。", None),
     ("section", "## § 2.1 Rings", "## § 2.2 环", SECTION),
     ("item", EXAMPLE, "> **例 1。** 取 $x$。", None),
     ("item", EXAMPLE, "> **例 2.** 取 $x$。", LABEL),
@@ -47,8 +69,8 @@ LABEL = "条目编号不一致"
     ("desc", block(r"x=1\text{ if }y=0"), block(r"x=1\text{ 当 }y=0"), None),
 ])
 def test_bilingual_chapter(tmp_path, kind, source, target, reason):
-    key = {"item": "1.2" if "Lemma" in source else "1",
-           "section": "2.1" if "2.1" in source else "", "desc": "D1"}[kind]
+    key = {"chapter": "1", "item": "1.2" if "Lemma" in source else "1",
+           "section": "2.1" if "2.1" in source else "", "desc": "D1", "exercise": "1"}[kind]
     name = source.split("§ ")[-1] if kind == "section" else ""
     fname = f"0001_{kind}.md"
     marker = f"<!-- book-summarizer DONE unit: id=0001 type={kind} key={key} name={name} -->"

@@ -19,6 +19,7 @@
 | PDF-Extract-Kit 源码 | clone 到 `model_root` | github.com/opendatalab/PDF-Extract-Kit |
 | 权重四组：MFD / MFR(unimernet_tiny) / OCR(PP-OCRv4) / Layout(doclayout_yolo_ft) | 落位 = `model_root` 下的固定子路径（`lib/user_config.py::weight_paths()` 派生，无需手配） | ModelScope `opendatalab/pdf-extract-kit-1.0`（HF 常不可达） |
 | Node.js | `npm install katex --no-save`（prep 校验用） | — |
+| markdown-it-py | 单元和成稿的 CommonMark 粗体渲染检查 | `python -m pip install markdown-it-py` |
 
 完整安装步骤（含 cudnn PATH 对齐、cudnn/bin 必须为空、各权重结构要求）见 **[`flows/prep/ref/environment.md`](flows/prep/ref/environment.md)**。
 

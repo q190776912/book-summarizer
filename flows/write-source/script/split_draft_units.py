@@ -48,6 +48,8 @@ import os
 import re
 import tempfile
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
@@ -69,6 +71,7 @@ import data.book_structure.book_structure as _bs
 from data.book_structure.book_structure import (chapter_json_path, chapter_label, list_chapter_keys,
                                                 unit_dir_name)
 import render_draft as _rd
+from lib.unit_markers import marker_line_mismatch
 
 OUT_SUB = os.path.join(_ac.OUT_DIR_NAME, "units")     # book_structure/units
 
@@ -276,7 +279,7 @@ def _done_keys(recs):
     return out
 
 
-def _load_done_index(out_dir):
+def _load_done_index(out_dir, new_units=None):
     """旧 manifest → ``{身份键: 旧单元记录}``（身份键见 `_done_keys`）。
 
     只登记首行确为 `DONE` 的单元——`DRAFT` 单元没有劳动可保护，重建本就是目的。
@@ -298,6 +301,24 @@ def _load_done_index(out_dir):
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise RuntimeError(f"{mpath} 无法安全重建已 DONE 单元，请先恢复清单和单元文件：{error}") from error
     keys = _done_keys(old_units)
+    # 旧版清单没有 ntype。只有新旧两边的 (type, key) 均唯一、标题一致时，
+    # 才能为本次匹配推断节点类型。计数包含 DRAFT，以免误认同号的另一条。
+    # _write_units 仍须核对原稿 hash，且不修改旧清单。
+    if new_units is not None and any("ntype" not in u for u in old_units):
+        new_keys = _done_keys(new_units)
+        old_counts = Counter((t, key) for t, _, key, _ in keys)
+        new_counts = Counter((t, key) for t, _, key, _ in new_keys)
+        unique = {}
+        for k, u in zip(new_keys, new_units):
+            t, nt, key, _ = k
+            if (nt and key.strip() and u.get("key") is not None
+                    and old_counts[t, key] == new_counts[t, key] == 1):
+                unique[t, key] = (k, u.get("name") or "")
+        for i, (k, u) in enumerate(zip(keys, old_units)):
+            match = unique.get((k[0], k[2]))
+            if ("ntype" not in u and u.get("key") is not None and match
+                    and (u.get("name") or "") == match[1]):
+                keys[i] = match[0]
     out, seen = {}, set()
     for k, u in zip(keys, old_units):
         fn = os.path.join(out_dir, u.get("file") or "")
@@ -307,8 +328,12 @@ def _load_done_index(out_dir):
             if not _DRAFT_RE.match(first):
                 raise RuntimeError(f"{fn} 单元标记无法识别，拒绝重建")
             continue
+        if mismatch := marker_line_mismatch(first, u, "源"):
+            raise RuntimeError(f"{fn} {mismatch}，拒绝重建，请先核对文件与正文归属")
         if not u.get("hash") or not isinstance(u["hash"], str):
             raise RuntimeError(f"{fn} 缺少原稿哈希，拒绝重建")
+        if not re.fullmatch(r"[0-9a-f]{40}", u["hash"]):
+            raise RuntimeError(f"{fn} 原稿哈希格式错误，拒绝重建")
         if k in out:
             # 旧 manifest 自身身份重复（正常流程产不出，损坏账本才可能）：该键整桶丢弃。
             seen.add(k)
@@ -319,6 +344,23 @@ def _load_done_index(out_dir):
     for k in seen:
         out.pop(k, None)
     return out
+
+
+def _replace_unit_dir(src, dst):
+    """Retry short Windows sharing conflicts without replacing a new destination."""
+    delays = iter((0.025, 0.075, 0.2))
+    while True:
+        if os.path.lexists(dst):
+            raise FileExistsError(f"单元目录已存在，拒绝覆盖 {dst}，待切换目录为 {src}")
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            delay = next(delays, None)
+            if (delay is None or getattr(exc, "winerror", None) not in (5, 32, 33)
+                    or not os.path.isdir(src)):
+                raise
+            time.sleep(delay)
 
 
 def split_chapter(ext, ch_key, language, force=False, keep_done=False):
@@ -349,11 +391,13 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
 
     units = _emit_units(node, language)
     out_dir = os.path.join(ext, OUT_SUB, unit_dir_name(ch_key))
-    if os.path.isdir(out_dir) and any(True for _ in os.scandir(out_dir)) and not force:
-        print("[split_draft_units] %s 已存在 units 目录，跳过（--force 覆盖）。" % chapter_label(ch_key))
-        return os.path.join(out_dir, "manifest.json")
+    if not force and os.path.isdir(out_dir):
+        with os.scandir(out_dir) as entries:
+            if next(entries, None) is not None:
+                print("[split_draft_units] %s 已存在 units 目录，跳过（--force 覆盖）。" % chapter_label(ch_key))
+                return os.path.join(out_dir, "manifest.json")
     # 先完整写完新目录，再切换。旧单元在同盘留底，写入失败不影响已改稿。
-    old = _load_done_index(out_dir)
+    old = _load_done_index(out_dir, units if keep_done else None)
     previous = Path(out_dir) / "manifest.json"
     final_md = (json.loads(previous.read_text(encoding="utf-8-sig")).get("final_md", "")
                 if keep_done and previous.is_file() else "")
@@ -370,12 +414,15 @@ def split_chapter(ext, ch_key, language, force=False, keep_done=False):
             backups = Path(ext) / "_draft_backups"
             backups.mkdir(exist_ok=True)
             backup = Path(tempfile.mkdtemp(prefix=Path(out_dir).name + "-", dir=backups)) / "units"
-            os.replace(out_dir, backup)
+            _replace_unit_dir(out_dir, backup)
         try:
-            os.replace(staged, out_dir)
+            _replace_unit_dir(staged, out_dir)
         except BaseException:
             if backup is not None:
-                os.replace(backup, out_dir)
+                try:
+                    _replace_unit_dir(backup, out_dir)
+                except OSError as exc:
+                    raise RuntimeError(f"草稿切换失败且未能恢复 {out_dir}，旧稿保留在 {backup}") from exc
             raise
     print(f"[split_draft_units] 已写入 {out_dir}" + (f"；旧稿备份 {backup}" if backup else ""))
     return os.path.join(out_dir, "manifest.json")

@@ -50,15 +50,22 @@ _FENCE = re.compile(r'[ \t]*(`{3,}|~{3,})')
 _TOKEN = re.compile(r'\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\$')
 
 
-def mask_inline_literals(line):
+def mask_inline_literals(line, *, code=" "):
     """在散文检查分隔公式前，先屏蔽代码和转义的美元符号。"""
     if '`' not in line and '\\$' not in line:
         return line
-    return _TOKEN.sub(lambda m: ' ' if m[1] or m[0] == '\\$' else m[0], line)
+    return _TOKEN.sub(lambda m: code if m[1] else ' ' if m[0] == '\\$' else m[0], line)
 
 
 def iter_math_fragments(text, *, include_unpaired=False):
     """产出 (行号, 显示块序号或 0, 公式原文)。仅定界符计数时以 -1 标记未闭合行内式。"""
+    for ln, block, expr in _math_events(text, include_unpaired=include_unpaired):
+        if expr is not None:
+            yield ln, block, expr
+
+
+def _math_events(text, *, include_unpaired=False, boundaries=False):
+    """When requested, also emit None at display delimiters and fenced code lines."""
     fence = None
     block = 0
     display = False
@@ -69,15 +76,21 @@ def iter_math_fragments(text, *, include_unpaired=False):
             if fence:
                 if match and match[1].startswith(fence) and not line[match.end():].strip():
                     fence = None
+                if boundaries:
+                    yield ln, 0, None
                 continue
             if match and (match[1][0] != '`' or '`' not in line[match.end():]):
                 fence = match[1]
+                if boundaries:
+                    yield ln, 0, None
                 continue
         # 定界行的缩进在公式外。其余行保留行首和行末控制字符。
         if line.strip(' \t') == '$$':
             if not display:
                 block += 1
             display = not display
+            if boundaries:
+                yield ln, block, None
             continue
 
         start = 0 if display else None
@@ -99,12 +112,34 @@ def iter_math_fragments(text, *, include_unpaired=False):
                     block += 1
                     start = pos
                 display = not display
+                if boundaries:
+                    yield ln, block, None
             elif not display:
                 start = pos
         if display:
             yield ln, block, line[start:]
         elif include_unpaired and start is not None:
             yield ln, -1, line[start:]
+
+
+def display_context(lines):
+    """Return zero-based code/display rows and the unclosed display's opening row."""
+    hidden = set()
+    opening = None
+    text = "\n".join(s.rstrip("\r\n") for s in lines)
+    for ln, block, expr in _math_events(text, boundaries=True):
+        if expr is None:
+            if block == 0:
+                hidden.add(ln - 1)
+            elif opening is None:
+                opening = ln - 1
+            else:
+                if opening != ln - 1:
+                    hidden.update(range(opening, ln))
+                opening = None
+    if opening is not None:
+        hidden.update(range(opening, len(lines)))
+    return hidden, opening
 
 
 def count_inline_dollars(text):

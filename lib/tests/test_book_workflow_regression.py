@@ -445,7 +445,8 @@ def _merge_cli(ext, *args):
         return merge_units.main()
 
 
-@pytest.mark.parametrize("invalid", ["empty", "absent", "excluded", "bad_contract"])
+@pytest.mark.parametrize("invalid", ["empty", "absent", "excluded", "bad_contract",
+                                      "wrong_key", "empty_contract"])
 def test_invalid_input_preserves_delivery(ext, invalid):
     marker, file = source(ext, "en")
     manifest = file.with_name("manifest.json")
@@ -457,12 +458,61 @@ def test_invalid_input_preserves_delivery(ext, invalid):
             obj = json.loads(manifest.read_bytes())
             obj["units"][0]["merge"] = False
             put(manifest, obj)
+        elif invalid in ("wrong_key", "empty_contract"):
+            put(ext / "book_structure/ch1.json", {} if invalid == "empty_contract" else
+                {"key": "2", "type": "chapter", "sub_sec": []})
         else:
             (ext / "book_structure/ch1.json").write_text("{", encoding="utf8")
     out = ext.parent / "Chapter1_Groups.md"
     out.write_bytes(b"keep")
     assert _merge_cli(ext, "--all") != 0
     assert out.read_bytes() == b"keep"
+
+
+def test_missing_contract_stops_single_and_whole_book(ext):
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "Every group is finite.", encoding="utf8")
+    missing = unit.parent.parent / "ch2"
+    put(missing / "manifest.json", json.loads(unit.with_name("manifest.json").read_bytes()))
+    (missing / unit.name).write_bytes(unit.read_bytes())
+    assert not gate_chapter(str(ext), 2)[0]
+    out = ext.parent / "Chapter1_Groups.md"
+    out.write_bytes(b"unchanged")
+    with pytest.raises(SystemExit):
+        _merge_cli(ext, "2")
+    assert _merge_cli(ext, "--all") != 0
+    assert out.read_bytes() == b"unchanged"
+
+
+@pytest.mark.parametrize("target", ["Chapter2_Rings.md", "shared.md"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_cross_chapter_output_is_not_overwritten(ext, explicit, target):
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "Every group here is finite.", encoding="utf8")
+    mp = unit.with_name("manifest.json")
+    meta = json.loads(mp.read_bytes())
+    path = ext.parent / target
+    path.write_bytes(b"original second chapter")
+    put(ext / "book_structure/ch2.json",
+        {"key": "2", "type": "chapter", "name": "2 Rings", "sub_sec": []})
+    put(mp.parent.parent / "ch2/manifest.json", dict(meta, final_md=target))
+    if not explicit:
+        put(mp, dict(meta, final_md=target))
+    with pytest.raises(SystemExit):
+        _merge_cli(ext, "1", *(["-o", str(path)] if explicit else []))
+    assert path.read_bytes() == b"original second chapter"
+
+
+@pytest.mark.parametrize("formula", ["$x＝1$", "$x=12，34$", "$x=１$", "$$\nx＋y=z\n$$"])
+def test_english_math_is_not_damaged_during_merge(ext, formula):
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "Consider the following condition.\n\n" + formula + "\n", encoding="utf8")
+    ok, msg = gate_chapter(str(ext), 1)
+    assert not ok and "英文清洗" in msg
+    out = ext.parent / "Chapter1_Groups.md"
+    out.write_bytes(b"unchanged")
+    assert _merge_cli(ext, "--all") != 0
+    assert out.read_bytes() == b"unchanged"
 
 
 def test_rebuild_keeps_delivery_policy(ext):
@@ -478,6 +528,136 @@ def test_rebuild_keeps_delivery_policy(ext):
     new = json.loads(path.read_bytes())
     assert new["units"][0]["merge"] is False
     assert new["final_md"] == data["final_md"]
+
+
+@pytest.mark.parametrize("args", [
+    ("1", "2", "-o", "preview.md"), ("--all", "1", "-o", "preview.md"),
+    ("1", "--al"), ("1", "--units-dir", "other"), ("1", "-o", ""),
+])
+def test_bad_cli_arguments_do_not_fall_through_to_publish(ext, args):
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "Every group is finite.", encoding="utf8")
+    with patch("merge_units.write_text") as write:
+        assert _merge_cli(ext, *args) == 2
+    write.assert_not_called()
+
+
+def test_existing_split_file_is_not_a_chapter_destination(ext):
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "Every group is finite.", encoding="utf8")
+    section = ext.parent / "Chapter1_1.2_Rings.md"
+    section.write_bytes(b"old section")
+    with pytest.raises(SystemExit):
+        _merge_cli(ext, "1", "-o", str(section))
+    assert section.read_bytes() == b"old section"
+    preview = ext.parent / "preview.md"
+    assert _merge_cli(ext, "1", "-o", str(preview)) == 0
+    assert "Every group" in preview.read_text(encoding="utf8")
+
+
+@pytest.mark.parametrize("invalid", ["directory", "readonly", "write_failure", "new_file"])
+def test_batch_retains_old_outputs_on_late_error(ext, invalid):
+    import merge_units as merge
+    marker, unit = source(ext, "en")
+    unit.write_text(marker + "This chapter describes finite groups.", encoding="utf8")
+    u2 = unit.parent.parent / "ch2"
+    put(ext / "book_structure/ch2.json",
+        {"key": "2", "type": "chapter", "name": "2 Rings", "sub_sec": []})
+    put(u2 / "manifest.json", json.loads(unit.with_name("manifest.json").read_bytes()))
+    (u2 / unit.name).write_text(marker + "The ring has a multiplicative identity.", encoding="utf8")
+    first, second = ext.parent / "Chapter1_Groups.md", ext.parent / "Chapter2_Rings.md"
+    if invalid != "new_file":
+        first.write_bytes(b"retain\r\noriginal\r\n")
+    if invalid == "directory":
+        second.mkdir()
+    else:
+        second.write_bytes(b"old")
+        if invalid == "readonly":
+            second.chmod(0o444)
+    writer = merge.write_text
+    calls = []
+
+    def write(path, text):
+        calls.append(Path(path))
+        if Path(path) == second:
+            raise PermissionError("locked")
+        return writer(path, text)
+
+    try:
+        with patch.object(merge, "write_text", write):
+            assert _merge_cli(ext, "--all") == 1
+        assert calls == ([first, second] if invalid in ("write_failure", "new_file") else [])
+        if invalid == "new_file":
+            assert not first.exists()
+        else:
+            assert first.read_bytes() == b"retain\r\noriginal\r\n"
+        assert second.is_dir() or second.read_bytes() == b"old"
+    finally:
+        if invalid == "readonly":
+            second.chmod(0o644)
+
+
+@pytest.mark.parametrize("text", ["", "This is just prose.", "# Chapter 2: Groups", "# 第 2 章 群"])
+def test_invalid_chapter_heading_is_rejected(ext, text):
+    unit = dict(id="0001", type="chapter", key="1", name="", file="chapter.md")
+    d = ext / "book_structure/units/ch1"
+    put(d / "manifest.json", {"language": "en", "units": [unit]})
+    (d / unit["file"]).write_text(split.DONE_MARK.format(**unit) + "\n" + text, encoding="utf8")
+    assert not gate_chapter(str(ext), 1)[0]
+
+
+@pytest.mark.parametrize("heading", ["# Chapter 1: Groups", "**Chapter 1. Groups**"])
+def test_chapter_heading_alone_cannot_erase_body(ext, heading):
+    unit = dict(id="0001", type="chapter", key="1", name="", file="chapter.md")
+    d = ext / "book_structure/units/ch1"
+    put(d / "manifest.json", {"language": "en", "units": [unit]})
+    (d / unit["file"]).write_text(split.DONE_MARK.format(**unit) + "\n" + heading + "\n", encoding="utf8")
+    target = ext.parent / "Chapter1_Groups.md"
+    target.write_bytes(b"keep")
+    assert _merge_cli(ext, "--all") == 1
+    assert target.read_bytes() == b"keep"
+
+
+def test_manifest_cannot_double_count_one_short_unit(ext):
+    marker, file = source(ext, "en")
+    file.write_text(marker + "Every group is finite.", encoding="utf-8-sig")
+    mp = file.with_name("manifest.json")
+    data = json.loads(mp.read_bytes())
+    data["units"] *= 2
+    put(mp, data)
+    assert not gate_chapter(str(ext), 1)[0]
+    assert _merge_cli(ext, "--all") == 1
+    data["units"].pop()
+    put(mp, data)
+    assert _merge_cli(ext, "--all") == 0
+    text = (ext.parent / "Chapter1_Groups.md").read_text(encoding="utf8")
+    assert text.strip() == "Every group is finite."
+
+
+def test_original_preserved_if_recovery_is_blocked(ext):
+    import merge_units as merge
+    first, second = ext.parent / "first.md", ext.parent / "second.md"
+    first.write_bytes(b"old")
+    writer = merge.write_text
+
+    def write(path, body):
+        if path == second:
+            raise OSError("locked")
+        writer(path, body)
+
+    import os
+    replace = os.replace
+
+    def replace_file(src, dst):
+        if Path(src).suffix == ".md":
+            raise PermissionError("cannot restore")
+        replace(src, dst)
+
+    with patch.object(merge, "write_text", write), patch.object(os, "replace", replace_file):
+        with pytest.raises(OSError, match="回滚失败"):
+            merge._publish_batch(ext, [(1, "units", first, "new"), (2, "units", second, "second")])
+    copies = list(ext.glob(".merge-backup-*/*.md"))
+    assert len(copies) == 1 and copies[0].read_bytes() == b"old"
 
 
 def test_translation_inherits_and_checks_exclusion(ext):

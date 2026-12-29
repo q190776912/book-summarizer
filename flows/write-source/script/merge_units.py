@@ -60,7 +60,10 @@ Basic Concepts``）与印面本就纯编号的节题（``### §7.1.1``）不受�
 import json
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
@@ -84,6 +87,9 @@ import render_draft as _rd
 import split_draft_units as _split
 import gate_units as _gate
 from lib.extraction_state import write_text
+from lib.delivery_names import delivery_key, section_number
+from lib.unit_integrity import (EN_CLEAN_CHARS, english_cleanup_risks,
+                                normalize_english_punctuation, unsafe_english_alt)
 from lib.translation_targets import language as normalize_language, targets, units_for
 from verify.script.struct_labels import (
     insert_item_separators as _insert_item_seps,
@@ -104,11 +110,9 @@ _CH_NAME = re.compile(r"^([0-9A-Za-z]+)\s+(.+)$", re.DOTALL)
 
 def _read_body(path):
     """读单元文件正文：去掉首行标记注释，返回正文行列表。"""
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
-    except Exception:
-        return []
+    # 门控和实际拼接之间文件仍可能变动。读取失败绝不能当作合法空单元。
+    with open(path, encoding="utf-8-sig") as f:
+        raw = f.read()
     m = _DONE_RE.match(raw)
     body = raw[m.end():] if m else raw
     return body.lstrip("\r\n").rstrip("\n").split("\n")
@@ -116,7 +120,7 @@ def _read_body(path):
 
 # CJK（含全/半角标点）字符类：文件名语种守卫与正文 clean_cjk 共用同一口径。
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+")
+_CJK_RUN_RE = EN_CLEAN_CHARS
 
 # 🔴 标题「被清洗掏空」检测（2026-10-30 Evans 4 章 + Arnold ODE 5 章实测）。
 # clean_cjk 整行删 CJK：一条题名只有中文的标题（`# Chapter 7: 线性演化方程`）清洗后
@@ -323,8 +327,10 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
     # 整理分隔线 + 空行（复用 render_draft，并同步 owners）
     lines, owners = _rd._tidy_separators(lines, owners)
     if clean_cjk is None:
-        clean_cjk = (language == "en")     # 翻译版（cn）自动不清 CJK
+        clean_cjk = (normalize_language(language) == "en")
     if clean_cjk:
+        for n, reason in english_cleanup_risks("\n".join(lines)):
+            raise SystemExit(f"[merge_units] {owners[n-1]} L{n} {reason}")
         emptied = []
         for i, ln in enumerate(lines):
             hit = heading_emptied_by_cjk_clean(ln)
@@ -343,7 +349,17 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
                 % (len(emptied), "\n".join(
                     "  x %s L%d: %r（题名 %r 会整条消失）" % (f or "?", i + 1, ln, t)
                     for (i, (f, ln, t)) in enumerate(emptied))))
-        lines = [_CJK_RUN_RE.sub("", ln) for ln in lines]
+        for i, ln in enumerate(lines):
+            if not _CJK_RE.search(ln):
+                continue
+            if "<img" in ln:
+                danger = unsafe_english_alt(ln)
+                if danger:
+                    raise SystemExit(f"[merge_units] {owners[i]} L{i+1} 英文图注清洗会丢失说明或"
+                                     f"疑似数学符号，请核对原图：{danger}")
+                # 单独的“图”是旧版占位符。保留一个英文标签，不要留下空 alt。
+                ln = re.sub(r"""(\balt\s*=\s*)(["'])\s*图\s*\2""", r"\1\2Figure\2", ln)
+            lines[i] = _CJK_RUN_RE.sub("", normalize_english_punctuation(ln))
         # owners 不受影响（行数不变，仅内容去 CJK）
 
     # 🔴 单元边界上的「`>` item 块 → 顶层散文」分隔线补齐（V-F / `i_prose_sep`，与
@@ -359,6 +375,9 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
     return lines, owners
 
 
+_SIDES = ("units", "units-translate", "units-translate-en")
+
+
 def _output_for(ext, ch_key, units_sub, out_md=None):
     """解析正式成稿路径，禁止用缺失或矛盾的语种推断文件名。"""
     out_dir = os.path.join(ext, _ac.OUT_DIR_NAME, units_sub, unit_dir_name(ch_key))
@@ -368,13 +387,19 @@ def _output_for(ext, ch_key, units_sub, out_md=None):
                          "split_draft_units / init_translate_units 初始化清单）。" % (chapter_label(ch_key), units_sub))
     with open(mpath, encoding="utf-8-sig") as f:
         manifest = json.load(f)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{mpath} 清单格式无效")
     language = normalize_language(manifest.get("language"))
     if units_sub != "units" and (language not in ("en", "cn") or units_for(language) != units_sub):
         raise ValueError(f"{mpath} 与译稿语种 {language} 不匹配")
-    book_dir = os.path.dirname(os.path.abspath(ext.rstrip("/\\")))
+    book_dir = os.path.dirname(os.path.abspath(os.fspath(ext).rstrip("/\\")))
     # 输出文件名优先级：-o > manifest.final_md > 按 language + 契约章名自动生成
-    if not out_md:
-        want = (manifest.get("final_md") or "").strip()
+    explicit = bool(out_md)
+    if not explicit:
+        want = manifest.get("final_md") or ""
+        if not isinstance(want, str):
+            raise ValueError(f"{mpath} 的 final_md 必须是文件名")
+        want = want.strip()
         if want:
             out_md = want if os.path.isabs(want) else os.path.join(book_dir, want)
     if not out_md:
@@ -389,27 +414,58 @@ def _output_for(ext, ch_key, units_sub, out_md=None):
     return os.fspath(out_md), language
 
 
-def _prepare_chapter(ext, ch_key, units_sub, clean_cjk, out_md=None, require_gate=True):
+def _check_destination(ext, ch_key, language, out_md, *, explicit):
+    """Check writability only for the selected output, never an unrelated edition."""
+    if Path(out_md).is_symlink():
+        raise ValueError(f"成稿目标是符号链接，拒绝覆盖：{out_md}")
+    dest = Path(out_md).resolve()
+    root = Path(ext).resolve().parent
+    if (dest.suffix.lower() != ".md" or (not explicit and dest.parent != root)
+            or dest.is_relative_to((Path(ext) / _ac.OUT_DIR_NAME).resolve())):
+        raise ValueError(f"成稿路径无效，禁止写入单元或覆盖非 Markdown 文件：{out_md}")
+    if dest.exists() and (not dest.is_file() or not dest.stat().st_mode & stat.S_IWRITE):
+        raise ValueError(f"成稿目标不是可写文件：{out_md}")
+    if dest.is_file() and section_number(dest):
+        raise ValueError(f"整章合并不能覆盖分节稿：{out_md}")
+    owner = delivery_key(dest)
+    if owner and owner != delivery_key(_final_md_name(ch_key, language, "")):
+        raise ValueError(f"成稿文件名与 {chapter_label(ch_key)} / {language} 不匹配：{out_md}")
+
+
+def _output_owners(ext):
+    """Index all declared and default outputs once, across chapters and editions."""
+    owners = {}
+    base = Path(ext) / _ac.OUT_DIR_NAME
+    for key in _gate.checked_chapter_keys(ext, _SIDES):
+        for side in _SIDES:
+            if (base / side / unit_dir_name(key) / "manifest.json").is_file():
+                path, _ = _output_for(ext, key, side)
+                owners.setdefault(Path(path).resolve(), set()).add((str(key), side))
+    return owners
+
+
+def _prepare_chapter(ext, ch_key, units_sub, clean_cjk, out_md=None, require_gate=True,
+                     *, owners=None):
     """生成待写入内容。单章、批量及指定译语的正式输出都经过此入口。"""
+    explicit = bool(out_md)
     out_md, lang = _output_for(ext, ch_key, units_sub, out_md)
+    _check_destination(ext, ch_key, lang, out_md, explicit=explicit)
     if units_sub != "units":
         from check_translate_parity import check_chapter_parity
         ok, problems = check_chapter_parity(ext, ch_key, target=lang)
         if not ok:
             raise SystemExit("；".join(problems[:5]))
-    # 单章调用也不得覆盖本章的另一语种，包括自定义 final_md。
-    dest = Path(out_md).resolve()
-    for side in ("units", "units-translate", "units-translate-en"):
-        folder = Path(ext) / _ac.OUT_DIR_NAME / side / unit_dir_name(ch_key)
-        if side == units_sub or not (folder / "manifest.json").is_file():
-            continue
-        other, _ = _output_for(ext, ch_key, side)
-        if dest == Path(other).resolve():
-            raise ValueError(f"{units_sub} 与 {side} 的输出路径冲突：{out_md}")
+    if owners is None:
+        owners = _output_owners(ext)
+    conflicts = owners.get(Path(out_md).resolve(), set()) - {(str(ch_key), units_sub)}
+    if conflicts:
+        raise ValueError(f"{ch_key} / {units_sub} 与 {sorted(conflicts)} 的输出路径冲突：{out_md}")
     lines, _owners = _assemble(ext, ch_key, units_sub, clean_cjk, require_gate)
     body = "\n".join(lines).rstrip()
-    if not body.strip():
-        raise SystemExit(f"{chapter_label(ch_key)} / {units_sub} 拼接正文为空，拒绝覆盖 {out_md}")
+    if not any(ln.strip() and ln.strip() != "---" and not re.match(r"^\s*#{1,6}\s", ln)
+               and not (i == 0 and re.match(r"^\s*(?:\*\*)?(?:Chapter\s*\d+|第\s*\d+\s*章|附录|补篇)", ln, re.I))
+               for i, ln in enumerate(lines)):
+        raise SystemExit(f"{chapter_label(ch_key)} / {units_sub} 拼接正文为空或仅剩标题，拒绝覆盖 {out_md}")
     return out_md, body + "\n"
 
 
@@ -417,6 +473,48 @@ def _publish(ch_key, units_sub, out_md, body):
     write_text(out_md, body)
     print("[merge_units] %s (%s) -> %s" % (chapter_label(ch_key), units_sub, out_md))
     return out_md
+
+
+def _publish_batch(ext, outputs):
+    """Keep the original files until the last atomic replacement succeeds."""
+    outputs = list(outputs)
+    root = Path(ext).resolve()
+    backup = Path(tempfile.mkdtemp(prefix=".merge-backup-", dir=root))
+    originals = {}
+    written = []
+    keep_backup = False
+    try:
+        for _, _, path, _ in outputs:
+            dest = Path(path)
+            if dest.exists():
+                saved = backup / f"{len(originals)}.md"
+                shutil.copy2(dest, saved)
+                originals[dest] = saved
+        for _, _, path, body in outputs:
+            write_text(path, body)
+            written.append(Path(path))
+    except BaseException as error:
+        failed = []
+        for dest in reversed(written):
+            try:
+                if dest in originals:
+                    os.replace(originals[dest], dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError as exc:
+                failed.append(f"{dest} ← {originals.get(dest, '新增')} ({exc})")
+        if failed:
+            keep_backup = True
+            raise OSError(f"部分成稿回滚失败，旧稿保留在 {backup}：{failed}") from error
+        raise
+    finally:
+        if not keep_backup and backup.resolve().parent == root:
+            try:
+                shutil.rmtree(backup)
+            except OSError as exc:
+                print(f"[merge_units] 临时备份未能清理：{backup} ({exc})")
+    for key, side, path, _ in outputs:
+        print(f"[merge_units] {chapter_label(key)} ({side}) -> {path}")
 
 
 def merge_chapter(ext, ch_key, out_md=None, clean_cjk=None, require_gate=True,
@@ -452,6 +550,9 @@ def merge_chapter_map(ext, ch_key, units_sub="units", require_gate=False, tmp_di
 
 def main():
     argv = list(sys.argv[1:])
+    if any(argv.count(opt) > 1 for opt in ("--units-dir", "--all", "--no-clean-cjk", "-o")):
+        print("[merge_units] 参数重复，拒绝写入。")
+        return 2
     units_sub = "units"
     if "--units-dir" in argv:
         i = argv.index("--units-dir")
@@ -464,7 +565,11 @@ def main():
     argv = [a for a in argv if a != "--no-clean-cjk"]
     merge_all = "--all" in argv
     argv = [a for a in argv if a != "--all"]
-    if not argv or (len(argv) < 2 and not merge_all):
+    valid_single = (len(argv) in (2, 4) and not argv[1].startswith("-")
+                    and (len(argv) == 2 or (argv[2] == "-o" and argv[3].strip()
+                                            and not argv[3].startswith("-"))))
+    if (units_sub not in _SIDES or not argv or argv[0].startswith("-")
+            or (len(argv) != 1 if merge_all else not valid_single)):
         print(__doc__)
         return 2
     ext = argv[0]
@@ -484,6 +589,11 @@ def main():
         if not keys:
             print("[merge_units] 缺分章契约")
             return 2
+        try:
+            owners = _output_owners(ext)
+        except (SystemExit, OSError, ValueError) as exc:
+            print(f"[merge_units] 预检失败：{exc}")
+            return 1
         for k in keys:
             try:
                 sides = [units_sub]
@@ -495,7 +605,7 @@ def main():
                         skipped += 1
                         continue
                 for side in sides:
-                    path, body = _prepare_chapter(ext, k, side, clean_cjk)
+                    path, body = _prepare_chapter(ext, k, side, clean_cjk, owners=owners)
                     dest = Path(path).resolve()
                     if dest in plan:
                         raise ValueError(f"与 {plan[dest][0]} 章输出路径冲突：{path}")
@@ -506,8 +616,12 @@ def main():
         if fails:
             print("[merge_units] 🔴 %d 章拼接失败: %s（须修复单元后重跑）" % (len(fails), fails))
             return 1
-        for output in plan.values():
-            _publish(*output)
+        if plan:
+            try:
+                _publish_batch(ext, plan.values())
+            except OSError as exc:
+                print(f"[merge_units] 批量写入失败：{exc}")
+                return 1
         print("[merge_units] --all 完成: %d 份拼接, %d 章跳过（无翻译单元）" % (len(plan), skipped))
         return 0
     ch = argv[1].strip()
@@ -516,12 +630,7 @@ def main():
         ch = m_ch.group(1)
     from data.book_structure.book_structure import norm_chapter_key
     ch = norm_chapter_key(ch)      # "3" → int 3，"A" → "A"（unit_dir_name 契约键型）
-    out_md = None
-    if len(argv) > 2 and argv[2] == "-o":
-        if len(argv) != 4:
-            print("[merge_units] -o 需要一个输出路径。")
-            return 2
-        out_md = argv[3]
+    out_md = argv[3] if len(argv) == 4 else None
     merge_chapter(ext, ch, out_md=out_md, clean_cjk=clean_cjk, units_sub=units_sub)
     return 0
 

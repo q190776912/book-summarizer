@@ -113,6 +113,30 @@ class TestAssembleGuard(unittest.TestCase):
         self.assertEqual(lines[0].strip(), u"# Chapter 1: Basic Concepts")
         self.assertTrue(any(u"English" in l or u"english" in l for l in lines), lines)
 
+    def test_clean_cjk_does_not_delete_mathematical_caption_symbols(self):
+        self._write('# Chapter 1: Captions\n\n<img src="f.png" alt="Case 入1 < 入2">')
+        with self.assertRaisesRegex(SystemExit, "0001_chapter_1.md"):
+            self._assemble()
+        self._write('# Chapter 1: Captions\n\n<img src="f.png" alt="Fig. 145. 入₁">')
+        with self.assertRaisesRegex(SystemExit, "0001_chapter_1.md"):
+            self._assemble()
+
+    def test_clean_cjk_keeps_brackets_and_label_separation(self):
+        self._write('# Chapter 1: Intro\n\n**Exercise 1**：Let x (modulo constants） be given.'
+                    '\n\n<img src="f.png" alt="图 ">')
+        lines, owners = self._assemble()
+        self.assertEqual(len(lines), len(owners))
+        self.assertIn("**Exercise 1** Let x (modulo constants) be given.", lines)
+        self.assertIn('<img src="f.png" alt="Figure">', lines)
+
+    def test_preview_does_not_corrupt_math_or_image_path(self):
+        for text in ("$x＝1$", "> $$\n> x=２\n> $$", '<img src="图1.png" alt="Fig. 1">'):
+            self._write("# Chapter 1: Test\n\n" + text)
+            with self.assertRaisesRegex(SystemExit, "0001_chapter_1.md"):
+                self._assemble()
+        self._write("# Chapter 1: Test\n\nLet $x=12$ be fixed.")
+        self.assertIn("Let $x=12$ be fixed.", self._assemble()[0])
+
     def test_cn_side_is_never_blocked(self):
         """翻译版（cn）不清 CJK：同一份中文题名必须照常拼出（闸只管 en 侧）。"""
         p = os.path.join(self.udir, "manifest.json")

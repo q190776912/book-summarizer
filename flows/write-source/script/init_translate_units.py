@@ -80,7 +80,7 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
     if not os.path.exists(mpath):
         raise SystemExit("[init_translate_units] %s 缺 units/manifest.json（先跑 "
                          "split_draft_units + agent 改好单元）。" % chapter_label(ch_key))
-    with open(mpath, encoding="utf-8") as f:
+    with open(mpath, encoding="utf-8-sig") as f:
         src_manifest = json.load(f)
     src_lang = src_manifest.get("language")
     languages = targets(src_lang)

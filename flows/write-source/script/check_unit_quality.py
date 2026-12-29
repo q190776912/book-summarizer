@@ -120,7 +120,9 @@ _boot.setup()
 
 # ── 复用 verify 已有检测（全部 import，不重新实现）────────────────────────
 from check_katex import check_display_math_closure   # F 层：$$ 闭合
+from lib.unit_integrity import english_cleanup_risks
 from katex_heuristics import (                        # F 层：裸数学检测
+    find_bold_parse_failures,
     find_bare_math_errors,
     find_raw_arrow_errors,
     find_naked_command_errors,
@@ -1504,13 +1506,15 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
     body_clean = "".join(lines)
 
     all_problems = _control_char_problems(body_clean)
+    if str(source_language or "").lower().replace("_", "-").split("-")[0] in ("en", "english"):
+        all_problems.extend(f"L{n} {reason}" for n, reason in english_cleanup_risks(body_clean))
+    line_list = body_clean.splitlines()
+    all_problems.extend(find_bold_parse_failures(line_list))
     if utype not in ("item", "desc", "exercise"):
         # 标题也可能含损坏的公式、占位符或空展示块。
         all_problems.extend(placeholder_problems(body_clean))
         all_problems.extend(empty_display_problems(body_clean))
         return (not all_problems, all_problems)
-
-    line_list = body_clean.splitlines()
 
     # ── F 层：按 verify 校验顺序 ──────────────────────────────────────
 

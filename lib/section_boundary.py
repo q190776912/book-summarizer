@@ -848,6 +848,12 @@ def scan_text(lines, page_ctx=None):
             severity = 'blocking'   # 错挂是实质错误，必须修，不是 WARN
 
         if page_ctx is not None:
+            if 'heading_early' in kinds and isinstance(page_ctx, PageCtx):
+                crossing = page_ctx.runin_crossing(h, lines, next_hi)
+                if crossing:
+                    kinds.append('runin_order')
+                    details.append(crossing)
+                    severity = 'blocking'
             sig = page_ctx.check(h, prev_blocks, next_blocks)
             if sig:
                 # Printed-page geometry alone is weak evidence: a legitimate
@@ -945,6 +951,41 @@ class PageCtx:
                 if best is None or p < best[0] or (p == best[0] and y < best[1]):
                     best = (p, y)
         return best
+
+    def runin_crossing(self, heading, lines, end):
+        """A printed section title and a distinct, unnumbered subheading may coincide.
+
+        Require two unique equation labels to cross the latter. A running header,
+        an OCR fragment in prose or a lone label is not enough to reorder the text.
+        """
+        title = heading.norm_title
+        if len(title) < 6 or not re.match(r'^\s*§?\s*\d', heading.title):
+            return None
+        start = self.find_heading(heading.title)
+        if not start:
+            return None
+        repeated = [(p, y) for p, y, nm, _ in self.blocks
+                    if nm == title and (p, y) > start]
+        if len(repeated) != 1:
+            return None
+        runins = [j for j in range(heading.line, end)
+                  if re.fullmatch(r'\s*\*\*[^*\n]+\*\*\s*', lines[j])
+                  and norm_alnum(lines[j]) == title]
+        if len(runins) != 1:
+            return None
+        printed = {}
+        for p, y, _, raw in self.blocks:
+            m = re.fullmatch(r'[（(](\d+(?:\.\d+)+)[）)]', re.sub(r'\s+', '', raw))
+            if m:
+                printed.setdefault(m[1], []).append((p, y))
+        tags = re.findall(r'\\tag\s*\{\s*(\d+(?:\.\d+)+)\s*\}',
+                          '\n'.join(lines[runins[0]+1:end]))
+        crossed = [t for t in tags if len(printed.get(t, ())) == 1
+                   and start < printed[t][0] < repeated[0]]
+        if len(set(crossed)) >= 2:
+            return ('run-in at line %d precedes equations %s in notes but follows them '
+                    'on printed page sequence (PDF p.%d)' %
+                    (runins[0]+1, ', '.join(crossed[:6]), repeated[0][0]))
 
     def _occurrences(self, snippet, near_page=None):
         key = norm_alnum(snippet)

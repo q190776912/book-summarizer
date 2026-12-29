@@ -58,6 +58,12 @@ def verdict(alt, label, cap):
 
 
 class TestBuildAlt(unittest.TestCase):
+    def test_declared_fig_period_is_not_repeated(self):
+        cap = "Fig. 3.8 Coordinates for the tangent bundle"
+        for labels in (["Fig.", "Figure"], ["Fig", "Figure"]):
+            with self.subTest(labels=labels):
+                self.assertEqual(build_alt(cap, "3.8", labels), cap)
+
     def assertClean(self, alt, label, cap, msg=None):
         self.assertEqual(verdict(alt, label, cap), u"净", msg or alt)
         self.assertIsNone(RE_LABELJUNK.search(alt), alt)

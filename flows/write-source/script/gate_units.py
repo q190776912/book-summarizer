@@ -149,7 +149,8 @@ from data.book_structure.book_structure import (
 import split_draft_units as _split
 import check_unit_quality as _quality
 from lib.unit_order import check_unit_order
-from lib.unit_integrity import duplicate_bodies
+from lib.unit_integrity import chapter_heading_issue, duplicate_bodies
+from lib.equation_references import reference_ignores, unit_reference_problems
 from lib.problem_coverage import coverage_problems, page_floor_problems, \
     chapter_exercise_problems, duplicate_exercise_statement_problems, \
     vi_omitted_problem_blocks, consolidated_head_chains
@@ -165,6 +166,19 @@ from lib.figure_alt_audit import chapter_alt_problems
 _OUT_RE = re.compile(r"<!-- book-summarizer (DRAFT|DONE) unit: id=(\S+) type=(\S+) key=(.*?) name=(.*?) -->")
 
 _KEY_NUM_RE = re.compile(r"(\d+(?:\.\d+)*)-(\d+)$")
+
+
+def checked_chapter_keys(ext, sides):
+    """A full run must not silently drop chapters whose contract disappeared."""
+    keys = list_chapter_keys(ext)
+    known = {unit_dir_name(k) for k in keys}
+    root = Path(ext) / _ac.OUT_DIR_NAME
+    for side in sides:
+        for path in (root / side).glob("*/manifest.json"):
+            name = path.parent.name
+            if name not in known and re.fullmatch(r"ch\d+|(?:appendix|supplement)\w*", name):
+                raise ValueError(f"{path} 找不到对应的章节契约，请核对 {name}.json")
+    return keys
 
 
 def _formula_layer_enabled(ext):
@@ -476,7 +490,7 @@ def _marker_leak_reason(path):
     裸箭头检查，所以正确写法是 line-1 逐字保留、只改 DRAFT→DONE。
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             line1 = f.readline().rstrip("\r\n")
     except Exception:
         return ""
@@ -489,7 +503,7 @@ def _marker_leak_reason(path):
 def _read_unit(path, *, preserve_cr=False):
     """读单元文件，返回 (mark, id, type, key, body, body_hash)；解析失败返回 (None, ...)。"""
     try:
-        with open(path, encoding="utf-8", newline="") as f:
+        with open(path, encoding="utf-8-sig", newline="") as f:
             raw = f.read().replace("\r\n", "\n")
     except Exception:
         return None, None, None, None, "", ""
@@ -781,21 +795,30 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
         units = manifest.get("units") if isinstance(manifest, dict) else None
         if not isinstance(units, list) or not units:
             return False, f"{mpath} 缺少非空 units 列表，拒绝空章。"
-        if any(not isinstance(u, dict) or not u.get("file") or not u.get("type")
+        if str(manifest.get("chapter_key", ch_key)) != str(ch_key):
+            return False, f"{mpath} 的 chapter_key 与章节 {ch_key} 不一致。"
+        if any(not isinstance(u, dict) or not isinstance(u.get("file"), str)
+               or not u["file"].endswith(".md") or Path(u["file"]).name != u["file"]
+               or u.get("type") not in ("chapter", "section", "item", "desc", "exercise")
                or "key" not in u or ("merge" in u and not isinstance(u["merge"], bool))
                for u in units):
             return False, f"{mpath} 单元记录或 merge 开关无效。"
+        if len({os.path.normcase(u["file"]) for u in units}) != len(units):
+            return False, f"{mpath} 存在重复单元文件，同一个文件不能重复拼接。"
     except (OSError, ValueError) as exc:
         return False, f"无法读取 {mpath}：{exc}"
-    # 旧单元自检允许无契约。已有契约却无法读取时不得跳过图片与条目对账。
+    # 旧式逐单元自检仍可离线运行。正式章级门控必须能核对本章契约。
     tag_map, img_map, contract = {}, {}, None
     cpath = chapter_json_path(ext, ch_key)
+    if not only_unit and not os.path.isfile(cpath):
+        return False, f"缺少章节契约 {cpath}，无法核对全章内容。"
     if os.path.exists(cpath):
         try:
             with open(cpath, encoding="utf-8-sig") as f:
                 contract = json.load(f)
-            if not isinstance(contract, dict) or not isinstance(contract.get("sub_sec", []), list):
-                raise ValueError("章节结构无效")
+            if (not isinstance(contract, dict) or not isinstance(contract.get("sub_sec"), list)
+                    or contract.get("type") != "chapter" or str(contract.get("key")) != str(ch_key)):
+                raise ValueError("章节结构无效或章键不匹配")
             tag_map = chapter_tag_map(contract)
             img_map = chapter_image_map(contract)
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
@@ -845,6 +868,9 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
         mark, uid, utype, key, body, bh = _read_unit(up, preserve_cr=True)
         if mark == "DONE" and not only_unit:
             included_bodies.append((u, body))
+        if u["type"] == "chapter" and u.get("merge") is not False:
+            if issue := chapter_heading_issue(body, ch_key):
+                problems.append(f"单元 {u['file']} {issue}")
         if units_sub != "units" and "src_hash" in u:
             source = os.path.join(ext, _ac.OUT_DIR_NAME, "units", unit_dir_name(ch_key), u["file"])
             if not u["src_hash"] or _read_unit(source)[-1] != u["src_hash"]:
@@ -1049,6 +1075,9 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
     # 比契约列表序更可靠，列表序可能被陈旧拆分排乱）。章末 dash 习题（N-M）豁免。
     problems.extend(check_unit_order(contract, units))
     problems.extend(duplicate_bodies(included_bodies))
+    if formula_on:
+        ignored = reference_ignores(ext, chapter_label(ch_key), formula_ignore)
+        problems.extend(unit_reference_problems(included_bodies, ignored))
     # 🔴 章级闸 ⑫：节末**编号内容**（典型形态＝节末 Problems 题面）覆盖对账。抽取期把
     # 习题块灌进前一编号项 / 证明节点的子树时，该节根本不出习题单元，写手看不见「该写
     # 12 道题」这件事，既有闸门也全看不见（tag / 图片 / 正文非空 / ⑩ 反向覆盖都是按
@@ -1230,8 +1259,17 @@ def main():
         chapters = [int(x) for x in argv[1:]]
     except ValueError:
         chapters = argv[1:]
-    keys = [k for k in list_chapter_keys(ext)
-            if not chapters or k in {str(c) for c in chapters}]
+    try:
+        if chapters:
+            selected = {str(c) for c in chapters}
+            keys = [k for k in list_chapter_keys(ext) if k in selected]
+            if missing := selected.difference(keys):
+                raise ValueError("缺少章节契约 " + "、".join(sorted(missing)))
+        else:
+            keys = checked_chapter_keys(ext, {units_sub, "units"})
+    except ValueError as exc:
+        print(f"[gate_units] {exc}")
+        return 2
     if only_unit and len(keys) != 1:
         # 🔴 自检模式必须**指定章**：单元文件名不含章信息，跨章扫会把每章都判成
         # 「不在 manifest」，几十条噪音里真正的 FAIL 反而看不见。

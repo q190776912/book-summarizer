@@ -27,11 +27,11 @@
 | S | section-boundary（节头附近跨节内容错位 / 重复：上一节尾巴挂到新节标题后、本节开头留在上一节、边界两侧同段重复；WARN 非阻断） | section_boundary | 2 | 否 | — | [section_boundary](section_boundary/section_boundary.md) |
 | B | item-numbering-integrity | item_numbering_integrity | 3 | 否 | — | [item_numbering_integrity](item_numbering_integrity/item_numbering_integrity.md) |
 | E | figure（图完整性 + 图有效性） | figure_completeness | 5 | 否 | — | [figure_completeness](figure_completeness/figure_completeness.md) |
-| F | format-verify（统一格式校验：KaTeX + 引用块 + 结构标签 + 条目分隔 + 证明间距 + 分隔空行 + 标题上空行 + 数学泄漏 + 引用块空行 + Example 块边界 `ex_bq_scope`） | format_verify | 6 | 否 | — | [format_verify](format_verify/format_verify.md) |
+| F | format-verify（统一格式校验：KaTeX + Markdown 粗体渲染 + 引用块 + 结构标签 + 条目分隔 + 证明间距 + 分隔空行 + 标题上空行 + 数学泄漏 + 引用块空行 + Example 块边界 `ex_bq_scope`） | format_verify | 6 | 否 | — | [format_verify](format_verify/format_verify.md) |
 | O | subitem-continuity | subitem_continuity | 15 | 否 | — | [subitem_continuity](subitem_continuity/subitem_continuity.md) |
 | P | verbose-gates | verbose_gates | 16 | 否 | — | [verbose_gates](verbose_gates/verbose_gates.md) |
 | Q | formula-tag | formula_tag | 17 | 否 | — | [formula_tag](formula_tag/formula_tag.md) |
-| U | unit-order（合并后单元结构阅读顺序 = 契约 page_start 页码单调；补 B/⑩/subsection 看不见的跨节跨页错乱） | unit_order | 18 | 否 | — | [unit_order](unit_order/unit_order.md) |
+| U | unit-order（合并后结构阅读顺序、单元与交付正文对账、公式回引） | unit_order | 18 | 否 | — | [unit_order](unit_order/unit_order.md) |
 
 🔴 **2026-11-13 两条 fail-closed 补强**：
 - **U 层无证据不得静音**：`unit_order` 在契约/单元缺失、units manifest 为空、交付 md 读失败时原返回 `{}`，而 `report.py` 用 `if md_st:` 把覆盖率整段跳过 → 「没测」被显示成「没问题」，与本层 docstring「零覆盖绝不显示成通过」直接矛盾。现 U 层恒返回带 `unmeasured: True` 的显式账本（md 读失败按 B/P 层同口径 fail-closed 抛错），`report.py` 对无证据打印 `[BLOCKED]` 并计入 `problems` 与 FAIL 行 `u-layer-no-evidence`。全库 1487 个校验组实测原有覆盖率打印齐全，改动零冲击。判据测试 `verify/tests/test_heading_sep_and_unit_order_gate.py`。

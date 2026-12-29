@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
     if (_c / "SKILL.md").exists():
@@ -68,8 +69,9 @@ class Base(unittest.TestCase):
                               encoding="utf-8"))["units"][0]["file"]
 
     def mark_done(self, fn, body):
+        first = self.read(fn).splitlines()[0].replace("DRAFT unit:", "DONE unit:")
         with open(os.path.join(self.dir_of(), fn), "w", encoding="utf-8") as f:
-            f.write(DONE_MARK + "\n" + body + "\n")
+            f.write(first + "\n" + body + "\n")
 
 
 class TestDoneMarkPredicate(Base):
@@ -87,6 +89,79 @@ class TestDoneMarkPredicate(Base):
 
 
 class TestKeepDone(Base):
+    def legacy_manifest(self, units):
+        self.emit(units)
+        mp = Path(sdu.split_chapter(self.ext, "1", "en"))
+        data = json.loads(mp.read_bytes())
+        for u in data["units"]:
+            u.pop("ntype")
+        data["units"][0]["merge"] = False
+        self.mark_done(data["units"][0]["file"], "旧版已改稿")
+        mp.write_text(json.dumps(data), encoding="utf-8")
+        return mp
+
+    def test_legacy_unique_source_keeps_done_and_exclusion(self):
+        mp = self.legacy_manifest([_unit(["原稿"])])
+        self.emit([_unit(["原稿"])])
+        sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        u = json.loads(mp.read_bytes())["units"][0]
+        self.assertEqual(u["ntype"], "description")
+        self.assertIs(u["merge"], False)
+        self.assertEqual(self.read(u["file"]), DONE_MARK + "\n旧版已改稿\n")
+
+    def test_legacy_matching_requires_unique_nonempty_key_name_and_same_source(self):
+        for case in ("old_duplicate", "new_duplicate", "empty_key", "name", "source"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as ext:
+                with patch.object(self, "ext", ext):
+                    path = Path(ext) / "book_structure"
+                    path.mkdir()
+                    (path / "ch1.json").write_text("{}", encoding="utf-8")
+                    key = "" if case == "empty_key" else "D1"
+                    orig = _unit(["原稿"], key=key)
+                    other = _unit(["原稿"], key=key, ntype="other", name="另一项")
+                    mp = self.legacy_manifest([orig, other] if case == "old_duplicate" else [orig])
+                    new = _unit(["变更" if case == "source" else "原稿"], key=key,
+                                name="改名" if case == "name" else "")
+                    self.emit([new, other] if case == "new_duplicate" else [new])
+                    sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+                    for u in json.loads(mp.read_bytes())["units"]:
+                        self.assertIn(" DRAFT unit:", self.read(u["file"]))
+
+    def test_legacy_missing_hash_still_blocks_rebuild(self):
+        mp = self.legacy_manifest([_unit(["原稿"])])
+        data = json.loads(mp.read_bytes())
+        data["units"][0].pop("hash")
+        mp.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "缺少原稿哈希"):
+            sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        self.assertIn("旧版已改稿", self.read(self.first()))
+
+    def test_invalid_hash_cannot_silently_reset_done(self):
+        mp = self.legacy_manifest([_unit(["原稿"])])
+        data = json.loads(mp.read_bytes())
+        for invalid in (" ", "abcd", "z" * 40, "0" * 40 + "\n"):
+            with self.subTest(invalid=invalid):
+                data["units"][0]["hash"] = invalid
+                mp.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "原稿哈希格式错误"):
+                    sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+                self.assertIn("旧版已改稿", self.read(self.first()))
+
+    def test_swapped_done_units_do_not_get_relabelled(self):
+        self.emit([_unit(["A"]), _unit(["B"], key="D2")])
+        mp = Path(sdu.split_chapter(self.ext, "1", "en"))
+        a, b = [mp.parent / u["file"] for u in json.loads(mp.read_bytes())["units"]]
+        self.mark_done(a.name, "first revised text")
+        self.mark_done(b.name, "second revised text")
+        aa, bb = a.read_bytes(), b.read_bytes()
+        a.write_bytes(bb)
+        b.write_bytes(aa)
+        original = mp.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "manifest"):
+            sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        self.assertEqual((a.read_bytes(), b.read_bytes(), mp.read_bytes()), (bb, aa, original))
+        self.assertFalse((Path(self.ext) / "_draft_backups").exists())
+
     def test_untouched_done_body_survives(self):
         self.emit([_unit(["原始正文"])])
         sdu.split_chapter(self.ext, "1", "en", force=True)
@@ -182,6 +257,63 @@ class TestKeepDone(Base):
 
 
 class TestForceGuard(Base):
+    def test_transient_directory_lock_retries_switch(self):
+        self.emit([_unit(["A"])])
+        locked = PermissionError("temporary lock")
+        locked.winerror = 32
+        replace = os.replace
+        attempts = []
+
+        def switch(src, dst):
+            attempts.append((src, dst))
+            if len(attempts) == 1:
+                raise locked
+            return replace(src, dst)
+
+        with patch.object(sdu.os, "replace", switch), patch.object(sdu.time, "sleep") as sleep:
+            sdu.split_chapter(self.ext, "1", "en", force=True)
+        sleep.assert_called_once()
+        self.assertEqual(attempts, [attempts[0]] * 2)
+        self.assertIn("A", self.read(self.first()))
+
+    def test_persistent_switch_failure_restores_done_chapter(self):
+        self.emit([_unit(["A"])])
+        sdu.split_chapter(self.ext, "1", "en", force=True)
+        self.mark_done(self.first(), "保留已有改稿")
+        replace = os.replace
+        locked = PermissionError("access denied")
+        locked.winerror = 5
+
+        def switch(src, dst):
+            if Path(src).parent.name.startswith(".draft-"):
+                raise locked
+            return replace(src, dst)
+
+        with patch.object(sdu.os, "replace", switch), patch.object(sdu.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                sdu.split_chapter(self.ext, "1", "en", force=True, keep_done=True)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertIn("保留已有改稿", self.read(self.first()))
+
+    def test_directory_created_during_retry_is_never_replaced(self):
+        src, dst = Path(self.ext) / "staged", Path(self.ext) / "new"
+        src.mkdir()
+        locked = PermissionError("temporary lock")
+        locked.winerror = 32
+        with patch.object(sdu.os, "replace", side_effect=locked) as switch, \
+                patch.object(sdu.time, "sleep", side_effect=lambda _: dst.mkdir()):
+            with self.assertRaises(FileExistsError):
+                sdu._replace_unit_dir(src, dst)
+        switch.assert_called_once()
+        self.assertTrue(dst.is_dir() and src.is_dir())
+
+    def test_unrelated_permission_error_is_not_retried(self):
+        with patch.object(sdu.os, "replace", side_effect=PermissionError("denied")), \
+                patch.object(sdu.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                sdu._replace_unit_dir(self.ext, self.dir_of())
+        sleep.assert_not_called()
+
     def _run(self, argv):
         old = sys.argv
         sys.argv = ["split_draft_units.py"] + argv

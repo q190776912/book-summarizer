@@ -708,9 +708,9 @@ class DeregisterFormulaTagsTest(unittest.TestCase):
         for kind in ("", "页码"):
             self._mk_bare_anchor()
             before = _snap(self.E)
-            rc, out = self._quiet(lambda: _run(self.E, numbers=(self.FA,), apply=True,
-                                               false_anchor=True, anchor_kind=kind,
-                                               evidence=EV_FA))
+            rc, out = self._quiet(lambda kind=kind: _run(
+                self.E, numbers=(self.FA,), apply=True,
+                false_anchor=True, anchor_kind=kind, evidence=EV_FA))
             self.assertEqual(rc, 2, "%r 不该放行" % kind)
             self.assertIn("--anchor-kind", out)
             self.assertEqual(_snap(self.E), before)

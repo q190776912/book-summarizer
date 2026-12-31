@@ -45,6 +45,20 @@ class TestMergedViewReuse(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(len(vc._TMP_VIEWS), 1)
 
+    def test_occupied_view_is_never_overwritten_or_removed(self):
+        from lib.verify_detail import detail_path
+        other = Path(self.d.name) / "._verify_merged_view_cn.md"
+        other.write_bytes(b"other process")
+        view = vc._merged_temp_path(self.d.name, 10, self.files)
+        self.assertNotEqual(Path(view), other)
+        self.assertEqual(vc._group_lang([view]), "cn")
+        self.assertEqual(detail_path(self.d.name, view, 10), detail_path(self.d.name, other, 10))
+        self.assertEqual(vc._merged_temp_path(self.d.name, 11, self.files[:1]), view)
+        self.assertNotIn("第二节", Path(view).read_text(encoding="utf8"))
+        vc._cleanup_tmp_views()
+        self.assertFalse(Path(view).exists())
+        self.assertEqual(other.read_bytes(), b"other process")
+
     def test_split_and_verification_view_preserve_isolated_cr(self):
         from tools.split_chapters import _plan_split
         from verify.format_verify.script.format_verify import check_katex

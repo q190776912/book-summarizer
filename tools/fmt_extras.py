@@ -189,7 +189,7 @@ def main():
 
     if args.cmd == 'dedent':
         if args.dir:
-            for fp in sorted(glob.glob(os.path.join(args.dir, '*.md'))):
+            for fp in sorted(glob.glob(os.path.join(glob.escape(args.dir), '*.md'))):
                 _process_file_dedent(fp, args.fix)
         elif args.path:
             _process_file_dedent(args.path, args.fix)
@@ -197,7 +197,7 @@ def main():
             ap.error('dedent needs <path> or --dir')
     elif args.cmd == 'normalize':
         if args.dir:
-            for fp in sorted(glob.glob(os.path.join(args.dir, '*.md'))):
+            for fp in sorted(glob.glob(os.path.join(glob.escape(args.dir), '*.md'))):
                 _process_file_normalize(fp, args.fix)
         elif args.path:
             _process_file_normalize(args.path, args.fix)

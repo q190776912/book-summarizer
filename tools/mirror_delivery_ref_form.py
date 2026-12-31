@@ -44,7 +44,8 @@ sys.path.insert(0, _HERE)
 from mirror_unit_line import chapter_md_files  # noqa: E402  （交付 md 命名形的唯一入口，别另算）
 
 _ANY_REF = re.compile(r"\(\s*[0-9IVXLCivxlc]{1,4}\s*\.\s*[0-9]{1,3}\s*\)")
-_TAG_INSIDE = re.compile(r"\\tag\s*\{[^{}]*\}")
+_TAG_START = re.compile(r"\\tag\*?\s*\{")
+_BRACE_OR_ESCAPE = re.compile(r"\\.|[{}]")
 # 源侧正文里已写成的目标形回指：`(I.12)` 与 `\tag{I.12}` 两种壳
 _SRC_PAREN = re.compile(r"\(\s*([IVXLC]{1,4})\s*\.\s*([0-9]{1,3})\s*\)")
 _SRC_BRACE = re.compile(r"\\tag\s*\{\s*([IVXLC]{1,4})\s*\.\s*([0-9]{1,3})\s*\}")
@@ -140,36 +141,48 @@ def build_map(tags, ch_int):
     return mp
 
 
-def rewrite(old, mp):
-    """→ (新文本, [(行号, 印面旧串, 目标串)])。逐行做 ⇒ 行号天生准确；只判定构造，不写盘。
-
-    `\tag{}` 段先藏起来再换（块号归 dereg / backfill 管），该行真有替换才还原。
-    """
-    order = sorted(mp, key=len, reverse=True)      # 长形先换，避免前缀吃掉短形
-    hits, out_lines = [], []
-    for ln, line in enumerate(old.split("\n"), 1):
-        stash = []
-
-        def hide(mo):
-            stash.append(mo.group(0))
-            return "\x00TAG%d\x00" % (len(stash) - 1)
-
-        prot = _TAG_INSIDE.sub(hide, line)
-        cur = prot
-        for src in order:
-            rx = re.compile(src)
-            for m in rx.finditer(cur):
-                hits.append((ln, m.group(0), mp[src]))
-            cur = rx.sub(lambda mo: mp[src], cur)
-        if cur != prot:
-            cur = re.sub(r"\x00TAG(\d+)\x00", lambda mo: stash[int(mo.group(1))], cur)
-            out_lines.append(cur)
+def _tag_spans(text):
+    """按配平的花括号保护整个公式编号，包括星号形式、嵌套命令和跨行参数。"""
+    pos = 0
+    while match := _TAG_START.search(text, pos):
+        depth = 1
+        for token in _BRACE_OR_ESCAPE.finditer(text, match.end()):
+            if token[0] == "{":
+                depth += 1
+            elif token[0] == "}":
+                depth -= 1
+                if not depth:
+                    pos = token.end()
+                    yield match.start(), pos
+                    break
         else:
-            out_lines.append(line)
+            # 编号未闭合，后面的文字不能可靠区分，保留原样。
+            yield match.start(), len(text)
+            return
+
+
+def rewrite(old, mp):
+    """返回改后文本和逐行命中记录，仅改写公式标签之外的回指。"""
+    rules = [(re.compile(src), mp[src]) for src in sorted(mp, key=len, reverse=True)]
+    hits, chunks = [], []
+    pos, ln = 0, 1
+    for start, end in [*_tag_spans(old), (len(old), len(old))]:
+        lines = old[pos:start].split("\n")
+        for i, line in enumerate(lines):
+            for rx, dst in rules:
+                for m in rx.finditer(line):
+                    hits.append((ln + i, m.group(0), dst))
+                line = rx.sub(lambda _, replacement=dst: replacement, line)
+            lines[i] = line
+        chunks.extend(("\n".join(lines), old[start:end]))
+        ln += len(lines) - 1 + old.count("\n", start, end)
+        pos = end
+
     if not hits:
         return old, []
-    new = "\n".join(out_lines)
-    if len(new.split("\n")) != len(old.split("\n")):
+    new = "".join(chunks)
+    out_lines = new.split("\n")
+    if len(out_lines) != len(old.split("\n")):
         raise SystemExit("[ref-form] 🔴 行数变了")
     if _ANY_REF.sub("", old) != _ANY_REF.sub("", new):
         raise SystemExit("[ref-form] 🔴 动了回指以外的字节")

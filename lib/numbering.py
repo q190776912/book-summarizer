@@ -81,10 +81,10 @@ def ordinal_depth(ocode):
         return None
     try:
         return ORDINAL_DEPTH[ocode]
-    except KeyError:
-            raise OrdinalDepthError(
+    except KeyError as exc:
+        raise OrdinalDepthError(
             f"ordinal type {ocode!r} 未登记 depth：须在 ORDINAL_DEPTH 注册 "
-            f"（合法码 {sorted(ORDINAL_DEPTH)!r}）")
+            f"（合法码 {sorted(ORDINAL_DEPTH)!r}）") from exc
 
 
 # ---------------------------------------------------------------------------

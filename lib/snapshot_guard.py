@@ -83,7 +83,7 @@ def _collect(extract_dir, book_dir, include_pages):
         base = os.path.join(extract_dir, sub) if sub else extract_dir
         if pat == "book_structure":
             continue
-        for p in glob.glob(os.path.join(base, pat)):
+        for p in glob.glob(os.path.join(glob.escape(base), pat)):
             rel = os.path.relpath(p, extract_dir).replace(os.sep, "/")
             if os.path.isfile(p):
                 if keep(p, rel):
@@ -95,14 +95,14 @@ def _collect(extract_dir, book_dir, include_pages):
                         rel2 = os.path.relpath(ap, extract_dir).replace(os.sep, "/")
                         if keep(ap, rel2):
                             out.append((ap, rel2))
-    for p in sorted(glob.glob(os.path.join(book_dir, "*.md"))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(book_dir), "*.md"))):
         out.append((p, "_book_root/" + os.path.basename(p)))
     return out
 
 
 def _prune(sd, family, keep):
     """只删本模块在 _snapshots/ 里写出的旧归档，别的文件一概不碰。"""
-    group = sorted(glob.glob(os.path.join(sd, "*_%s.tar.gz" % family)))
+    group = sorted(glob.glob(os.path.join(glob.escape(sd), "*_%s.tar.gz" % family)))
     for old in group[:-keep] if keep > 0 else group:
         try:
             os.remove(old)
@@ -137,7 +137,7 @@ def snapshot(book_dir, extract_dir, tag):
 
 def restore_hint(extract_dir):
     sd = _snap_dir(extract_dir)
-    group = sorted(glob.glob(os.path.join(sd, "*.tar.gz")))
+    group = sorted(glob.glob(os.path.join(glob.escape(sd), "*.tar.gz")))
     if not group:
         return "（无快照可回滚）"
     return "可用最近快照回滚: %s   命令: tar xzf <archive> -C <extract_dir>" % group[-1]

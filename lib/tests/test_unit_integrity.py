@@ -111,6 +111,22 @@ def test_editorial_change_needs_context():
     assert not check("The map (modulo constants） is well defined.", "The map (modulo constants) is well defined.")[0]
 
 
+def test_equivalence_qualifiers_checked_before_and_after_merge():
+    from lib.translation_integrity import translation_problems
+    unit = {"type": "item", "file": "example.md"}
+    for src, bad, good, contrast in [
+        ("A smooth structure unique up to diffeomorphism.", "在同胚意义下唯一。", "在微分同胚意义下唯一。",
+         "Classify the spaces up to homeomorphism."),
+        ("The curves are freely homotopic.", "这两条曲线自由同痕。", "这两条曲线自由同伦。",
+         "They are also isotopic."),
+    ]:
+        assert translation_problems([(unit, src, bad)], "cn")
+        assert delivery_integrity([unit], [bad], [0], bad, read_original=lambda _, text=src: text)[0]
+        assert not translation_problems([(unit, src, good)], "cn")
+        assert not translation_problems([(unit, src + " " + contrast, bad)], "cn")
+        assert not translation_problems([(unit, src, bad)], "en")
+
+
 def test_conjunction_between_formulas_is_valid():
     unit = {"type": "exercise", "file": "1"}
     first = "$$\ny=1\n$$\n\n与\n\n"

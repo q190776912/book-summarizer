@@ -249,6 +249,15 @@ def _int_to_roman(n):
             n -= val
     return ''.join(result)
 
+def _format_ordinal(seq_type, value):
+    """用当前编号块的原始体例显示序号。"""
+    if seq_type == 'roman':
+        return _int_to_roman(value)
+    if seq_type == 'alpha' and 1 <= value <= 26:
+        return chr(ord('a') + value - 1)
+    return str(value)
+
+
 def _split_roman_suffix(lb):
     """'iia' -> 'ii' when the leading part is valid roman and the tail is a short
     alpha suffix; 'ii' -> 'ii'. Returns None if the label is not of that shape."""
@@ -596,15 +605,6 @@ def check_ordinal_subitem_gaps(md_file, ext_dir=None, ch=None, start=None, end=N
                     ctx_label = s[:30]
                     break
 
-        # Format helper: display ordinal in original notation
-        def _fmt(ord_val):
-            if seq_type == 'numeric':
-                return str(ord_val)
-            elif seq_type == 'roman':
-                return _int_to_roman(ord_val)
-            else:  # alpha
-                return chr(ord('a') + ord_val - 1) if 1 <= ord_val <= 26 else str(ord_val)
-
         type_tag = {'numeric': 'num', 'roman': 'roman', 'alpha': 'alpha'}[seq_type]
 
         # 本块名下的组题声明号（只印图的题，见 _O_GROUP_DECL_RE 的归属规则）。
@@ -619,11 +619,11 @@ def check_ordinal_subitem_gaps(md_file, ext_dir=None, ch=None, start=None, end=N
                 # 只列**未被抑制**的前导号（旧版把 1..min-1 全列出来，读者无法分辨
                 # 哪些是真缺、哪些只是同清单更早块里已有——判定用的是子集检查，
                 # 这里收窄显示口径不改变判定）。
-                head_missing = [_fmt(v) for v in range(1, min_ord)
+                head_missing = [_format_ordinal(seq_type, v) for v in range(1, min_ord)
                                 if v not in _head_prev]
                 out.append(
                     f"  x L{first_line}: [{ctx_label}] HEAD gap ({type_tag}) — "
-                    f"sequence starts at ({_fmt(min_ord)}), "
+                    f"sequence starts at ({_format_ordinal(seq_type, min_ord)}), "
                     f"missing ({', '.join(head_missing)}) before first item"
                 )
 
@@ -645,8 +645,8 @@ def check_ordinal_subitem_gaps(md_file, ext_dir=None, ch=None, start=None, end=N
                 continue
             if set(internal_missing).issubset(prev_ords | block_union | decl_here):
                 continue
-            present_str = ', '.join(_fmt(v) for v in run_vals)
-            missing_str = ', '.join(_fmt(v) for v in internal_missing)
+            present_str = ', '.join(_format_ordinal(seq_type, v) for v in run_vals)
+            missing_str = ', '.join(_format_ordinal(seq_type, v) for v in internal_missing)
             out.append(
                 f"  x L{run[0][0] + 1}: [{ctx_label}] INTERNAL gap ({type_tag}) — "
                 f"present: ({present_str}), missing: ({missing_str})"

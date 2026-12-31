@@ -48,7 +48,7 @@ def scan(root, sample_lines):
         book = units.split(os.sep + "_extract" + os.sep)[0]
         bf = bl = 0
         samples = []
-        for p in sorted(glob.glob(os.path.join(units, "*", "*.md"))):
+        for p in sorted(glob.glob(os.path.join(glob.escape(units), "*", "*.md"))):
             probs = cq.loose_math_problems(io.open(p, encoding="utf-8").read())
             if not probs:
                 continue

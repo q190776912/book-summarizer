@@ -103,7 +103,7 @@ def toc_entries(extract, pages):
 
 def unit_sections(units_dir):
     out = set()
-    for fp in glob.glob(os.path.join(units_dir, 'ch*', '*section_*.md')):
+    for fp in glob.glob(os.path.join(glob.escape(units_dir), 'ch*', '*section_*.md')):
         ch = int(re.search(r'ch(\d+)', os.path.basename(os.path.dirname(fp))).group(1))
         m = SEC_UNIT.search(os.path.basename(fp))
         if m:

@@ -94,6 +94,21 @@ class ItemNumberingIntegrityLabelRecoveryTest(unittest.TestCase):
             ignore=list(ignore),
         )
 
+    def test_no_markdown_path_reports_missing_input(self):
+        ctx = VerifyContext(ch=12, start=12, end=12, md_file=None, ext_dir=None,
+                            config=self._per_type_cfg([]))
+        with self.assertRaisesRegex(RuntimeError, "Markdown"):
+            _md_gap_blocking(ctx)
+
+    def test_gap_order_and_ignores_stay_local_to_the_group(self):
+        md = self.MD.replace("**Definition 12.2.** d2.", "")
+        ctx = _ctx_with_md(md, self._per_type_cfg(["Theorem 12.3"]))
+        blocking, warnings, _, _, _ = _md_gap_blocking(ctx)
+        gaps = [line.split("BLOCKING): ")[1].split("（")[0] for line in blocking]
+        self.assertEqual(gaps, ["0:12 缺号 4", "0:12 缺号 7", "0:12 缺号 1", "1:12 缺号 2"])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("[IGNORE-SUSPECT] 0:12 缺号 3", warnings[0])
+
     def test_ignored_theorem_gaps_suppressed_after_fix(self):
         """Theorem 12.3 / 12.4 are in `ignore` -> must NOT produce a BLOCK.
 

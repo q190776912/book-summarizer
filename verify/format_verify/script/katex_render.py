@@ -48,9 +48,7 @@ def _install_katex():
 
 
 def run_render_check(md_file):
-    """Run katex_validate.js (REAL KaTeX render) on md_file. Returns a list of
-    error strings. If node/katex is unavailable, returns a WARNING (heuristic
-    only) instead of silently passing — so a missing toolchain is visible."""
+    """Render a Markdown path or open text stream. Only confirmed success returns []."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     # katex_validate.js lives at the skill ROOT (parent of format/), not in
     # format/ — search both so the real render check is found either way.
@@ -78,12 +76,14 @@ def run_render_check(md_file):
     env = dict(os.environ)
     env['NODE_PATH'] = nm
     try:
-        r = subprocess.run([node, js, md_file], capture_output=True,
-                           text=True, encoding='utf-8', env=env, timeout=180)
+        source = md_file.read() if hasattr(md_file, "read") else None
+        r = subprocess.run([node, js, '-' if source is not None else md_file],
+                           input=source, capture_output=True, text=True,
+                           encoding='utf-8', env=env, timeout=180)
     except Exception as e:
         return [f'[render] failed to run node: {e}']
-    if r.returncode != 0:
-        out = (r.stdout + r.stderr)
-        return [l for l in out.splitlines()
-                if l.strip() and not l.startswith('KATEX RENDER')]
-    return []
+    if r.returncode == 0 and r.stdout.strip() == 'KATEX RENDER OK' and not r.stderr.strip():
+        return []
+    errors = [line for line in (r.stdout + '\n' + r.stderr).splitlines()
+              if line.strip() and not line.startswith('KATEX RENDER')]
+    return errors or [f'[render] no confirmed KaTeX result (exit {r.returncode})']

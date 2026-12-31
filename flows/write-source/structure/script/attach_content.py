@@ -241,6 +241,52 @@ def _figure_blocks(ext, page):
     return out
 
 
+_SIDE_LABEL = re.compile(
+    r"(?:example|exercise|problem|例题?|练习题?|习题)\s*\d+(?:[.-]\d+)*[.：:]?", re.I)
+
+
+def _align_line_edges(blocks):
+    """校正同一行左侧题号、右侧证毕符与正文顶边的微小偏差。
+
+    保留题号的锚点。行内公式与宿主共用同一框，必须一起归入题干。
+    """
+    by_x = None
+    for marker in blocks:
+        if marker["kind"] != "text":
+            continue
+        text = marker["text"].strip()
+        label = _SIDE_LABEL.fullmatch(text)
+        if not label and not _QED_TEXT.fullmatch(text):
+            continue
+        height = marker["bottom"] - marker["y"]
+        if height <= 0:
+            continue
+        edge = marker["x1"]
+        if by_x is None:
+            by_x = sorted(blocks, key=lambda block: block["x"])
+        for b in by_x:
+            if b is marker or b["kind"] not in ("text", "formula"):
+                continue
+            h = b["bottom"] - b["y"]
+            if not 0.5 * height <= h <= 2 * height:
+                continue
+            offset = marker["y"] - b["y"]
+            if abs(offset) > 0.25 * min(h, height):
+                continue
+            if label and b["x"] >= marker["x1"] and b["x"] - edge <= 2 * height:
+                b["y"] = max(b["y"], marker["y"])
+                edge = max(edge, b["x1"])
+            elif not label and offset < 0 and b["x1"] <= marker["x"]:
+                # 证毕符常在行尾右对齐。短末行留白很大时，须有紧邻的上一
+                # 印刷行横跨两者，才能认定在同一栏，防止跨栏搬动。
+                if marker["x"] - b["x1"] <= 8 * height or any(
+                        prev["kind"] == "text" and prev["x"] <= b["x"] + height
+                        and prev["x1"] >= marker["x"] and
+                        0.5 * height <= b["y"] - prev["y"] <= 2 * height
+                        for prev in blocks):
+                    marker["y"] = b["y"]
+
+
 def _collect_blocks(ext, start, end, ch=None, page_dir=None):
     """收集 [start, end] 页全部内容块，页内按 (y, x) 稳定排序，跨页拼接。
 
@@ -369,6 +415,7 @@ def _collect_blocks(ext, start, end, ch=None, page_dir=None):
         # _splice_inline 之前，否则家具块内的行内公式会被拼进上一行正文。
         texts, disp = _strip_furniture(texts, disp, p)
         page_blocks = _splice_inline(texts, disp)
+        _align_line_edges(page_blocks)
         page_blocks.extend(_figure_blocks(ext, p))
         page_blocks.sort(key=lambda b: (b["y"], b["x"]))
         page_blocks = _attach_formula_tags(page_blocks, ncomp,
@@ -826,6 +873,10 @@ def _filter_noise(blocks, page_height, n_pages, ncomp=None, letter=False):
     kept = []
     for b in blocks:
         if b["kind"] == "text":
+            # 独占的证毕符不是噪声。即使多页都出现，也必须交给证明切分。
+            if _QED_TEXT.fullmatch(b["text"].strip()):
+                kept.append(b)
+                continue
             n = _norm(b["text"])
             if not n:
                 continue
@@ -864,24 +915,11 @@ def _filter_noise(blocks, page_height, n_pages, ncomp=None, letter=False):
 # ---------------------------------------------------------------------------
 # 锚点事件（结构节点 → (page, y)），复用 build_structure 的定位逻辑
 # ---------------------------------------------------------------------------
-_SEC_NO_PREFIX = re.compile(r'^[\dA-Z]+(?:\.[\dA-Z]+)*\s+(.*)$', re.DOTALL)
-_NUM_KEY_RE = re.compile(r'^[\dA-Z]+(?:\.[\dA-Z]+)+$')
-
-
 def _section_anchor(ext, node, page_dir=None):
     page = int(node.get("page_start") or 0)
-    name = (node.get("name") or "").strip()
     key = str(node.get("key") or "")
-    title = name if key.startswith("U") else (_SEC_NO_PREFIX.match(name).group(1)
-                                              if _SEC_NO_PREFIX.match(name) else name)
-    y = _bs._numbered_heading_y(ext, key, page, page_dir=page_dir)
-    if y is not None:
-        return page, float(y)
-    if title:
-        pos = _bs._find_title_pos(ext, title, page, page, page_dir=page_dir)
-        if pos:
-            return page, float(pos[1])
-    return page, 0.0
+    y = _bs._section_y(ext, key, node.get("name"), page, page_dir=page_dir)
+    return page, float(y or 0)
 
 
 def _item_anchor(ext, node, page_dir=None):
@@ -1064,8 +1102,17 @@ def _drop_heading_residue(stripped, originals, name):
         h = max(y1 - y0, 1.0)
         same = [c for c in geo if c["page"] == b["page"]
                 and min(y1, c.get("bottom", c["y"])) - max(y0, c["y"]) > 0.5 * h]
-        same.sort(key=lambda c: (c["y"], c.get("x") or 0.0))
-        return "".join(str(c.get("text") or "") for c in same)
+        same.sort(key=lambda c: c.get("x") or 0.0)
+        # 另一栏的正文即使同高，也不能拼入标题后当作残块删除。
+        line = []
+        for c in same:
+            if (line and line[-1].get("x1") is not None and c.get("x") is not None
+                    and c["x"] - line[-1]["x1"] > 3 * h):
+                if b.get("x", 0) < c["x"]:
+                    break
+                line = []
+            line.append(c)
+        return "".join(str(c.get("text") or "") for c in line)
 
     keep = []
     for b in stripped:
@@ -1095,7 +1142,9 @@ _PROOF_MARKER = re.compile(
 # 之后的「证」为内联证明标记。宁整不碎，识别不了就不拆。
 _CN_INLINE_PROOF = re.compile(
     r'(?<=[。．.!！?？)）\]])\s*(?:证(?![明毕据实])|证明(?![的于了过程法]))')
-_QED_TEXT = re.compile(r'口|□|∎|证毕|Q\.?\s?E\.?\s?D', re.IGNORECASE)
+_QED_TEXT = re.compile(
+    r"(?<![\u4e00-\u9fff])口(?![\u4e00-\u9fff])|□|∎|证毕[。．.]?(?:\s*[□∎口])?"
+    r"|(?<![a-zA-Z])Q\.?\s?E\.?\s?D(?![a-zA-Z])\.?", re.I)
 _QED_LATEX = re.compile(r'\\(?:square|blacksquare|qed|QED|sqsupset)\b')
 # 章尾标题（🔴 2026-09-21 实测缺陷修复）：一章节末常挂「习题N / 思考题 / 内容提要 /
 # 评注 / 小结 / 注记」等**非条目**尾料，且这些标题不带 定理/定义 序标 → 结构检测器
@@ -1350,9 +1399,11 @@ def _split_proofs(item_key, blocks):
             pending = []
             i += 1
             pb = [dict(b, text=marker)] if marker != (b.get("text") or "") else [b]
+            # 短证明可在同一行起止，下一块已经是后文。
+            complete = any(not marker[m.end():].strip() for m in _QED_TEXT.finditer(marker))
             rest_blk = None
             hit_tail = False
-            while i < n:
+            while not complete and i < n:
                 if _is_tail_heading(blocks[i]):
                     hit_tail = True
                     break  # 章尾标题：证明到此收束；其后全部转残留，不再扫描

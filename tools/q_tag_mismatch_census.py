@@ -7,32 +7,34 @@ r"""q_tag_mismatch_census.py — 跨书普查 Q 层「同号配错式」判据�
 
 用法：
     python tools/q_tag_mismatch_census.py <corpus_root> [--hi 0.80] [--min-body 12]
-                                          [--book 子串] [--lang en|cn] [--verbose]
+                                          [--book 子串] [--lang 语种代码] [--verbose]
+
+分节稿按同一语种的整章比较，命中保留节文件名。语种代码可用 cn、en 或原文语种。
 
 🔴 只读：不改任何文件、不写台账。
 """
-import io
 import json
 import os
 import sys
 from pathlib import Path
 
-for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
-    if (_c / "SKILL.md").exists():
-        _ROOT = str(_c)
-        break
-else:
-    _ROOT = str(Path(__file__).resolve().parents[1])
-for _p in (_ROOT, os.path.join(_ROOT, "lib")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-import lib.boot as _boot
-_boot.setup()
 
+def _bootstrap():
+    parents = Path(__file__).resolve().parents
+    root = next((p for p in parents if (p / "SKILL.md").is_file()), parents[1])
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from lib import boot
+    boot.setup()
+
+
+_bootstrap()
+
+from lib.delivery_names import edition                             # noqa: E402
 from lib.numbering import resolve_formula_type                      # noqa: E402
 from chapter_map import load_chapter_records                        # noqa: E402
 from tag_formula_pairing import (pairing_problems,                  # noqa: E402
-                                 printed_tag_bodies)
+                                 printed_tag_bodies, summary_tag_bodies)
 from verify_chapter import chapter_md_groups                        # noqa: E402
 
 
@@ -61,7 +63,7 @@ def _ignore_for_chapter(ext, label, fblock):
     fp = os.path.join(ext, "ignore_%s.json" % label)
     if os.path.exists(fp):
         try:
-            d = json.load(io.open(fp, encoding="utf-8"))
+            d = json.loads(Path(fp).read_text(encoding="utf-8-sig"))
             if isinstance(d, list):
                 ign |= {str(x) for x in d}
             elif isinstance(d, dict):
@@ -77,7 +79,7 @@ def census_book(book_dir, hi, min_body, only_lang=None, verbose=False):
     mfp = os.path.join(ext, "chapter_map.json")
     if not (os.path.exists(cfp) and os.path.exists(mfp)):
         return None
-    cfg = json.load(io.open(cfp, encoding="utf-8"))
+    cfg = json.loads(Path(cfp).read_text(encoding="utf-8-sig"))
     if "ch" not in cfg:            # 老平铺格式：整体即正文配置
         cfg = {"ch": cfg}
     # 🔴 必须走 `chapter_map.iter_chapter_records` 的归一化通道：磁盘上有三种形态
@@ -111,17 +113,24 @@ def census_book(book_dir, hi, min_body, only_lang=None, verbose=False):
             skipped.append("%s:no-md" % ch)
             continue
         examined += 1
+        printed = None
         for grp in groups:
-            lang = "cn" if os.path.basename(grp[0]).startswith("第") else "en"
+            lang, _ = edition(grp[0])
             if only_lang and lang != only_lang:
                 continue
-            printed = printed_tag_bodies(ext, ch, start, end, ncomp, lead)
+            if ncomp == 1:  # 单分量编号会按节重启，pairing_problems 不判。
+                continue
+            if printed is None:
+                printed = printed_tag_bodies(ext, ch, start, end, ncomp, lead)
             if len(printed) < 3:
                 continue
+            # 与整章校验一致，另一节中已正确标号的公式也参与归属比较。
+            summary_by_file = {md: summary_tag_bodies(md) for md in grp}
             for md in grp:
                 rows = pairing_problems(ext, ch, start, end, md, ncomp=ncomp,
                                         ignore=ign, lead=lead, hi=hi,
-                                        min_body=min_body, printed=printed)
+                                        min_body=min_body, printed=printed,
+                                        summary_by_file=summary_by_file)
                 for r in rows:
                     out.append((ch, lang, os.path.basename(md), r))
     census_book.last = (examined, len(chapters), skipped)

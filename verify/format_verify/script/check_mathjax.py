@@ -42,7 +42,8 @@ BAD_ENVS = frozenset({
     'array', 'matrix', 'pmatrix', 'bmatrix', 'vmatrix', 'Vmatrix',
     'smallmatrix', 'subarray', 'eqnarray', 'eqnarray*', 'CD',
 })
-_ENV_OR_TAG = re.compile(r'\\(begin|end)\{([^}]+)\}|\\tag\{')
+_ENV_OR_TAG = re.compile(r'\\\\|\\(begin|end)\s*\{\s*([^\s{}]+)\s*\}|\\tag\*?\s*\{')
+_ESCAPE_OR_COMMENT = re.compile(r'\\.|%')
 _CTRL = re.compile(r'[\x00-\x09\x0b-\x1f]')
 _QUOTE = re.compile(r'^(?: *> ?)+')
 _FENCE = re.compile(r'[ \t]*(`{3,}|~{3,})')
@@ -122,6 +123,46 @@ def _math_events(text, *, include_unpaired=False, boundaries=False):
             yield ln, -1, line[start:]
 
 
+_TEX_WORDS = re.compile(
+    r'(?<![A-Za-z\\])(?:infty|leqslant|geqslant|cdots|ldots|varphi|varepsilon|'
+    r'epsilon|rightarrow|Rightarrow|dprime|subseteq|cdot|leq|geq|neq|quad|'
+    r'(?:begin|end|frac|mathbf|mathbb|mathrm|sqrt)(?=\s*\{)|'
+    r'(?:lim|sum|int)(?=\s*_)|left(?=\s*[(|{])|right(?=\s*[)|}]))(?![A-Za-z])')
+_TEX_LITERAL = re.compile(r'\\(?:text\w*|operatorname\*?|mathrm|mbox|verb)\s*\{(?:[^{}]|\{[^{}]*\})*\}')
+
+
+def _before_comment(expr):
+    """Only an unescaped percent sign starts a TeX comment."""
+    if "%" in expr:
+        for token in _ESCAPE_OR_COMMENT.finditer(expr):
+            if token[0] == "%":
+                return expr[:token.start()]
+    return expr
+
+
+def lost_command_problems(text):
+    """KaTeX accepts stripped command names as products of ordinary letters."""
+    if not _TEX_WORDS.search(text):
+        return
+    reported = set()
+    for ln, _, expr in iter_math_fragments(text):
+        if ln in reported:
+            continue
+        code = _TEX_LITERAL.sub(" ", _before_comment(expr))
+        words = _TEX_WORDS.findall(code)
+        if not words:
+            continue
+        # A lone English word or variable name is weak evidence. Require a
+        # TeX-specific construction, a cluster or an unmistakable symbol.
+        if (len(words) >= 2 or words[0] in {
+                "begin", "end", "frac", "mathbf", "mathbb", "mathrm", "sqrt",
+                "infty", "leqslant", "geqslant", "cdots", "ldots", "varphi",
+                "varepsilon", "rightarrow", "Rightarrow", "dprime", "subseteq"}
+                or re.search(r'!\s*(?:leq|geq|neq|cdot)\s*!|(?<!\\)epsilon\s*[}_^]', code)):
+            reported.add(ln)
+            yield ln, "公式疑似丢失命令反斜杠（%s），请对照原页核对变量和运算符" % "、".join(words[:5])
+
+
 def display_context(lines):
     """Return zero-based code/display rows and the unclosed display's opening row."""
     hidden = set()
@@ -160,7 +201,9 @@ def scan_text(text):
         if block != active:
             stack.clear()
             active = block
-        for m in _ENV_OR_TAG.finditer(code):
+        for m in _ENV_OR_TAG.finditer(_before_comment(code)):
+            if m[0] == r"\\":
+                continue
             kind, env = m.groups()
             if kind == 'begin':
                 stack.append(env)
@@ -208,14 +251,21 @@ def format_control_chars(path, problems):
     return out
 
 
+def source_problems(path, text):
+    """独立命令和整章 F 层共用同一份诊断。"""
+    return ([f"{path} L{ln} {reason}" for ln, reason in lost_command_problems(text)]
+            + format_problems(path, scan_text(text))
+            + format_control_chars(path, scan_control_chars(text)))
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv:
+    if not argv or argv[0] in ("--help", "-h"):
         print(__doc__)
-        return 2
+        return 0 if argv else 2
     files = []
     if argv[0] == '--dir':
-        if len(argv) < 2:
+        if len(argv) != 2:
             print('ERROR: --dir requires a directory path')
             return 2
         directory = argv[1]
@@ -225,22 +275,21 @@ def main(argv=None):
                     files.append(os.path.join(root, fn))
     else:
         files = [p for p in argv if p != '--fix']
+    if not files:
+        print('[mathjax] 没有可校验的 Markdown 文件：%s' % ' '.join(argv))
+        return 2
     total = 0
     for p in files:
         try:
-            text = read_source(p)
-            problems = scan_text(text)
-            ctrl = scan_control_chars(text)
+            problems = source_problems(p, read_source(p))
         except OSError as exc:
             print('[mathjax] 读取失败 %s: %r' % (p, exc))
             return 2
-        for line in format_problems(p, problems):
+        for line in problems:
             print(line)
-        for line in format_control_chars(p, ctrl):
-            print(line)
-        total += len(problems) + len(ctrl)
+        total += len(problems)
     if total:
-        print('[mathjax] 共 %d 处公式兼容/控制字符问题' % total)
+        print('[mathjax] 共 %d 处公式兼容、命令或控制字符问题' % total)
     return 1 if total else 0
 
 

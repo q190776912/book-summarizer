@@ -77,7 +77,7 @@ def test_ambiguous_and_exempt_references_do_not_block(tmp_path):
     (tmp_path / "ignore_ch8.json").write_text('{"8.4-3": "verified"}', encoding="utf-8")
     (tmp_path / "ignore_fig_ch8.json").write_text('["8.4.2"]', encoding="utf-8")
     ignored = reference_ignores(tmp_path, "ch8", ["3#4.1"])
-    assert ignored == {"4.1", "8.4.3"}
+    assert ignored == {"3#4.1", "8.4.3"}
     assert not equation_references(chapter(middle), ignored)[0][1]
     assert reference_ignores(tmp_path, "ch7", []) == set()
     text = middle + "\n（式 10.1，编号从略）或简写为……"
@@ -93,3 +93,22 @@ def test_numbering_across_included_units_only():
     assert not list(unit_reference_problems(records, {"8.4.3"}))
     records[1][0]["merge"] = False
     assert not list(unit_reference_problems(records))
+
+
+def test_scoped_waiver_stays_with_the_candidate(tmp_path):
+    ignored = reference_ignores(tmp_path, "ch3", ["7.2#8.4-3"])
+    text = chapter(middle)
+    for heading in ["", "## §3.4 Test\n", "## §7.20 Different\n"]:
+        assert equation_references(heading + text, ignored)[0][1]
+    assert not equation_references("## §7.2 Target\n" + text, ignored)[0][1]
+    assert equation_references("## §3.4 Test\n" + text.replace(cite, "## §7.2 Target\n"+cite), ignored)[0][1]
+
+
+def test_grouped_and_named_results():
+    a = display(r"x=y\tag{8.4.3a}")
+    b = display(r"x=z\tag{8.4.3b}")
+    assert not equation_references(chapter(a, b))
+    assert equation_references(chapter(a))
+    assert equation_references(chapter("## §3.1 A", a, "## §3.2 B", b))
+    assert not equation_references(chapter("**8.4.3 反演公式 (Inversion Formula)**", middle))
+    assert equation_references(chapter("**8.4.3 Other result**", middle))

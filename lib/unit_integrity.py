@@ -2,8 +2,9 @@
 import re
 from collections import Counter, defaultdict
 
+from lib.unit_continuity import transitions
 from lib.unit_order import norm_text
-from lib.translation_integrity import uniformity_conflict
+from lib.translation_integrity import equivalence_conflict, uniformity_conflict
 
 _TAG = re.compile(r"(?<!\\)\\tag\*?\s*\{\s*([^{}\n]+?)\s*\}")
 _SEP = re.compile(r"(?m)^[ \t]*---[ \t]*$")
@@ -242,11 +243,16 @@ def _shared_display(left, right):
     return not set(keys(left)).isdisjoint(keys(right))
 
 
-def duplicate_bodies(records):
+def duplicate_bodies(records, *, review=None):
     """合并前检查同章中重复收录的长正文。短标题、空单元和合法省略不参与。"""
     records = list(records)
     seen = {}
     repeated = list(_overlap_problems(records))
+    for blocking, message in transitions(records):
+        if blocking:
+            repeated.append(message)
+        elif review is not None:
+            review.append(message)
     for u, text in records:
         if not text or u.get("merge") is False or u.get("type") not in ("item", "exercise", "desc"):
             continue
@@ -324,6 +330,8 @@ def delivery_integrity(units, raw_bodies, positions, md_text, *, read_original=N
     blocking, review = [], []
     records = list(zip(units, raw_bodies))
     blocking.extend(_overlap_problems(records))
+    for error, message in transitions(records):
+        (blocking if error else review).append(message)
     owners = defaultdict(list)
     source_tags = Counter()
     md = _compact(md_text)
@@ -342,6 +350,9 @@ def delivery_integrity(units, raw_bodies, positions, md_text, *, read_original=N
             continue
         if pos is not None:
             owners[pos].append((name, len(text)))
+        if read_original and ("在同胚意义下" in raw or "自由同痕" in raw):
+            if issue := equivalence_conflict(read_original(u), raw):
+                blocking.append(f"{name} {issue}")
         if text in md:
             continue
         if (read_original and "一致性" in text and text.replace("一致性", "相合性") in md

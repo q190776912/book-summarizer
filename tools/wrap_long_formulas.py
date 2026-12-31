@@ -434,7 +434,7 @@ def apply_dir(book_dir, tgt=45, dry=True, wanted=None, show=False,
     max_w = THRESH if max_w is None else max_w
     max_h = DEFAULT_H if max_h is None else max_h
     applied = skipped = 0
-    for fp in sorted(glob.glob(os.path.join(book_dir, '*.md'))):
+    for fp in sorted(glob.glob(os.path.join(glob.escape(book_dir), '*.md'))):
         lines = open(fp, encoding='utf-8').read().split('\n')
         out = list(lines)
         edits = []        # [(oi, ci, new_lines)]，🔴 最后逆序应用（正序会让后续行号失效）
@@ -510,7 +510,7 @@ def main():
                   show='--show' in sys.argv)
         return
     plan = {}
-    for fp in sorted(glob.glob(os.path.join(BOOK, '*.md'))):
+    for fp in sorted(glob.glob(os.path.join(glob.escape(BOOK), '*.md'))):
         name = os.path.basename(fp)
         lines = open(fp, encoding='utf-8').read().split('\n')
         hits = []

@@ -677,7 +677,7 @@ def run_full_book(pdf_path, out_dir, weights=DEFAULT_WEIGHTS,
     fig_dir = figure_dir(out_dir)      # 书根 figure/（2026-09-01 起与总结 md 同级）
     os.makedirs(fig_dir, exist_ok=True)
     # remove previous DETECTION artefacts (keep any chNN_* assigned/manual crops)
-    for old in glob.glob(os.path.join(fig_dir, "det_*.png")):
+    for old in glob.glob(os.path.join(glob.escape(fig_dir), "det_*.png")):
         try:
             os.remove(old)
         except OSError:
@@ -729,7 +729,7 @@ def run_chapter(pdf_path, out_dir, ch, start, end, weights=DEFAULT_WEIGHTS,
     fig_dir = figure_dir(out_dir)      # 书根 figure/（2026-09-01 起与总结 md 同级）
     os.makedirs(fig_dir, exist_ok=True)
     # remove this chapter's old det crops (named det_p{PAGE}_{IDX}.png)
-    for old in glob.glob(os.path.join(fig_dir, "det_*.png")):
+    for old in glob.glob(os.path.join(glob.escape(fig_dir), "det_*.png")):
         try:
             base = os.path.basename(old)
             # det_p{page}_{idx}.png -> page = int after 'det_p'

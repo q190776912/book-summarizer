@@ -889,7 +889,7 @@ def main():
                 json.loads(mout)
             except ValueError as ex:
                 raise SystemExit(u"[resync_figure_refs] manifest 改后不是合法 JSON：%s ｜ %r"
-                                 % (mp, ex))
+                                 % (mp, ex)) from ex
             for uf, want in mwants.get(mp, []):
                 rsp = row_span(mout, uf)
                 got = [os.path.basename(v) for _o, v in arr_slots(mout[rsp[0]:rsp[1] + 1])]
@@ -997,7 +997,7 @@ def main():
                     json.loads(cout)
                 except ValueError as ex:
                     raise SystemExit(u"[resync_figure_refs] 契约改后不是合法 JSON：%s ｜ %r"
-                                     % (cp, ex))
+                                     % (cp, ex)) from ex
                 staged[cp] = (craw, cout, len(cedits), u"契约")
                 tot["con"] += len(cedits)
         for path, (praw, pout, n, kind) in staged.items():

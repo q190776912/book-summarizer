@@ -133,6 +133,18 @@ class Base(unittest.TestCase):
 
 
 class AssemblyEquivalence(Base):
+    def test_review_on_success_before_merging(self):
+        for i, body in enumerate([r"Check $\exists y (z = A \land x\in z)$.", REWRITE], 1):
+            unit = self.manifest["units"][i-1]
+            self._write(unit["file"], _marker("DONE", unit["id"], unit["key"], unit["name"]), body)
+        review = []
+        ok, msg = gate_units.gate_chapter(self.ext, "1", review=review)
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(review), 1)
+        self.assertIn(review[0], msg)
+        self.assertIn("[复核]", msg)
+        self.assertIn("0001_desc_D1.md", msg)
+
     def test_heading_formula_checked_before_merge(self):
         u = self.manifest["units"][0]
         for kind in ("chapter", "section"):

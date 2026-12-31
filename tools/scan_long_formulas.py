@@ -319,7 +319,7 @@ def rendered_rows(body):
 # ---------------------------------------------------------------- 扫描
 def scan(book, thresh_w=DEFAULT_W, thresh_h=DEFAULT_H):
     out = {}
-    for fp in sorted(glob.glob(os.path.join(book, '*.md'))):
+    for fp in sorted(glob.glob(os.path.join(glob.escape(book), '*.md'))):
         lines = open(fp, encoding='utf-8').read().split('\n')
         name = os.path.basename(fp)
         hits = []

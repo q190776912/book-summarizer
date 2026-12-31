@@ -379,6 +379,39 @@ class PhantomExerciseExemptionTest(unittest.TestCase):
 
 
 class RenderMappingTest(unittest.TestCase):
+    def test_mathjax_issue_blocks_before_merge(self):
+        block = r"\begin{aligned}x &= y\tag* {1}\end{aligned}"
+        ok, issues = _item("**定理 1.1**\n\n$$\n" + block + "\n$$\n")
+        self.assertFalse(ok)
+        self.assertTrue(any("MathJax" in issue and "aligned" in issue for issue in issues))
+
+    def test_unconfirmed_node_result_cannot_pass(self):
+        import io
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+        import katex_render
+        for rc, output in [(1, ""), (1, "KATEX RENDER ERRORS:\n"), (0, "")]:
+            with patch.object(katex_render.subprocess, "run",
+                              return_value=CompletedProcess([], rc, output, "")):
+                self.assertTrue(katex_render.run_render_check(io.StringIO("$x$")))
+
+    def test_render_from_memory_does_not_touch_other_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, units = self._make_fake(tmp)
+            other = Path(tmp) / "_gate_render_tmp_other"
+            other.mkdir()
+            (other / "note.md").write_bytes(b"other")
+            before = set(Path(tmp).rglob("*"))
+            self.assertEqual(gu._render_check_chapter(tmp, out_dir, units[:1]), [])
+            self.assertEqual(set(Path(tmp).rglob("*")), before)
+            self.assertEqual((other / "note.md").read_bytes(), b"other")
+
+    def test_unclosed_display_is_reported_by_the_renderer(self):
+        import io
+        import katex_render
+        problems = katex_render.run_render_check(io.StringIO("$$\na=b\n"))
+        self.assertTrue(any("unclosed display" in p for p in problems), problems)
+
     def _make_fake(self, tmp):
         """构造最小 extract 目录：units/ch1/ 下两个 DONE 单元（一好一坏公式）。"""
         out_dir = os.path.join(tmp, "book_structure", "units", "ch1")

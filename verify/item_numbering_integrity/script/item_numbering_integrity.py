@@ -36,6 +36,7 @@ import re
 import functools
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import chain
 
 from verify.script.base import VerifyLayer, LayerResult
 from key_parse import sortkey, _canon_label, COMBINED_LABEL_KINDS
@@ -1446,7 +1447,7 @@ def _md_gap_blocking(ctx):
     known = ctx.ignore
     evidenced_ignore = getattr(ctx, 'evidenced_ignore', set())
     if not ctx.md_file:
-        return [], [], set(), []
+        raise RuntimeError("B 层 _md_gap_blocking 缺少待检查的 Markdown 路径")
     try:
         with open(ctx.md_file, encoding='utf-8-sig') as stream:
             txt = stream.read()
@@ -1700,18 +1701,19 @@ def _md_gap_blocking(ctx):
         first, last = nums[0], nums[-1]
         size = len(nums)
 
-        def emit(n):
-            # route-A: .md 自身以 "Table/Figure CH.N" 引用的编号（Fraleigh 编入
-            # 连续序号但写成正文/加粗条头）不是缺失条目，直接跳过，不报缺号。
-            if prefix_str:
-                try:
-                    pref_tuple = tuple(int(x) for x in prefix_str.split('.'))
-                except ValueError:
-                    pref_tuple = None
-            else:
-                pref_tuple = ()
+        # 先查中间缺号，再查首项缺失。只有至少三项的序列才检查首项。
+        interior = range(first + 1, last)
+        leading = range(1, first) if size >= 3 else ()
+        try:
+            pref_tuple = tuple(int(x) for x in prefix_str.split('.')) if prefix_str else ()
+        except ValueError:
+            pref_tuple = None
+        for n in chain(interior, leading):
+            if n in present:
+                continue
+            # route-A: 正文引用的 Table/Figure CH.N 已占用该编号。
             if pref_tuple is not None and (pref_tuple, n) in md_uncat:
-                return
+                continue
             # Human-readable token used for known_gaps / ignore matching, e.g.
             # "Theorem 12.3".  Both the raw token (original label language) and
             # the EN-normalized token are accepted, so a known_gaps entry
@@ -1720,51 +1722,38 @@ def _md_gap_blocking(ctx):
             # (label_candidates) so an ignore entry "Theorem 12.3" matches the
             # emitted token even though the grouping key only carries `gi`.
             full = (prefix_str + '-' if prefix_str else '') + str(n)
-            matched = False
             matched_token = None
             for lab in label_candidates:
                 token = f"{lab} {full}" if lab and lab != 'uncat' else full
                 token_norm = f"{_norm_label(lab)} {full}" if lab and lab != 'uncat' else full
                 for cand in (token, token_norm, f"{gk}:{n}", full):
                     if _norm_sep(cand) in known or cand in ignore:
-                        matched = True
                         matched_token = cand
                         break
-                if matched:
+                if matched_token is not None:
                     break
-            if matched:
+            if matched_token is not None:
                 # 审核护栏：ignore 只应抑制「.md 中真实存在」的条头，不得掩盖
                 # 「源侧序列洞」（被忽略的编号在 .md 中本就不存在）。
                 # 但若该 ignore 已附 VERIFIED-SPARSE 证据（agent 已核对源书，确认是
                 # 共享计数器 / 作者稀疏编号，非真实缺项），则与 audit_ignore.py 的
                 # ACCEPTED 判定保持一致 → 不再重复告警；未附证据者仍照常告警，护栏不弱化。
-                if n not in present:
-                    if (evidenced_ignore
-                            and (matched_token in evidenced_ignore
-                                 or _norm_sep(matched_token) in evidenced_ignore)):
-                        return
-                    warnings.append(
-                        f"  [IGNORE-SUSPECT] {gk} 缺号 {n}（序列 {first}..{last}）："
-                        f"ignore 条目掩盖了一个源侧序列洞（{full} 在 .md 中并不存在），"
-                        f"疑似隐藏真实缺项。请核对源书：若确为稀疏编号请在 ignore 注明举证；"
-                        f"若 .md 本应含 {full} 请用 manual_overrides 补回，勿用 ignore 隐藏。")
-                return
+                if (evidenced_ignore
+                        and (matched_token in evidenced_ignore
+                             or _norm_sep(matched_token) in evidenced_ignore)):
+                    continue
+                warnings.append(
+                    f"  [IGNORE-SUSPECT] {gk} 缺号 {n}（序列 {first}..{last}）："
+                    f"ignore 条目掩盖了一个源侧序列洞（{full} 在 .md 中并不存在），"
+                    f"疑似隐藏真实缺项。请核对源书：若确为稀疏编号请在 ignore 注明举证；"
+                    f"若 .md 本应含 {full} 请用 manual_overrides 补回，勿用 ignore 隐藏。")
+                continue
             msg = (f"{gk} 缺号 {n}（序列 {first}..{last} 不连续 — "
                    f"严格模式：请核对源书确认是稀疏编号(登记 ignore)还是确有遗漏(应补写)）")
             if cfg.strict:
                 blocking.append("  WARN (BLOCKING): " + msg)
             else:
                 warnings.append(msg)
-
-        # 中间缺号（序列内部的洞）：最可疑，总是提示
-        for n in range(first + 1, last):
-            if n not in present:
-                emit(n)
-        # 首项缺失（first>1）：仅当序列较长(>=3)时提示，避免单发条目的噪声
-        if first > 1 and size >= 3:
-            for n in range(1, first):
-                if n not in present:
-                    emit(n)
 
     # --- 顺序校验 (ORDERING, 始终 BLOCKING) ---
     # 同「节前缀(prefix_str)」内，阅读顺序中的编号必须单调不减；若某编号出现在

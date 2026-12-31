@@ -259,12 +259,15 @@ def _assemble(ext, ch_key, units_sub="units", clean_cjk=None, require_gate=True)
         raise SystemExit("[merge_units] %s 缺 %s/manifest.json（先 "
                          "split_draft_units / init_translate_units 初始化清单）。" % (chapter_label(ch_key), units_sub))
     if require_gate:
-        ok_g, gdet = _gate.gate_chapter(ext, ch_key, units_sub=units_sub)
+        review = []
+        ok_g, gdet = _gate.gate_chapter(ext, ch_key, units_sub=units_sub, review=review)
         if not ok_g:
             raise SystemExit(
                 "[merge_units] 🔴 强制门控未通过（%s / %s），拒绝拼接：\n%s\n"
                 "须先把全部单元按 writing-rules 改好 / 译好（首行 DONE + 质量校验通过）、"
                 "重跑 gate_units 通过后再 merge。" % (chapter_label(ch_key), units_sub, gdet))
+        for line in review:
+            print(f"[merge_units] {chapter_label(ch_key)} {units_sub} [复核] {line}", file=sys.stderr)
     with open(mpath, encoding="utf-8-sig") as f:
         manifest = json.load(f)
     language = manifest.get("language") or "cn"

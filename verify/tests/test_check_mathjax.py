@@ -164,6 +164,37 @@ def test_environment_and_tag_order_in_one_line_and_code_fences():
     assert not scan_text(r"$$\begin{aligned}x=y\end{aligned}\tag{1}$$")
 
 
+def test_environment_tag_variants_and_comments():
+    for tag in (r"\tag {1}", r"\tag*{1}", r"\tag*  {1}"):
+        block = r"$$\begin {aligned}x=y" + tag + r"\end {aligned}$$"
+        assert scan_text(block)[0][:2] == (1, "aligned")
+    assert not scan_text(r"$$\begin{aligned}x\\tag{a}\end{aligned}$$")
+    assert not scan_text("$$\n" + r"\begin{aligned} x=1\% % \tag{1}" + "\n" + r"\end{aligned}$$")
+
+
+def test_cli_and_verify_share_lost_command_diagnostics(tmp_path, capsys):
+    from verify.format_verify.script.format_verify import check_katex
+    path = tmp_path / "chapter.md"
+    path.write_text(r"$x+infty$", encoding="utf8")
+    assert main([str(path)]) == 1
+    line = capsys.readouterr().out.splitlines()[0]
+    assert "infty" in line and line in check_katex(str(path))[1]
+    path.write_text("$$\n" + r"x=1\% % infty" + "\n$$\n", encoding="utf8")
+    assert main([str(path)]) == 0
+
+
+def test_empty_directory_is_not_a_successful_math_check(tmp_path, monkeypatch):
+    import pytest
+    import check_katex
+    for path in (tmp_path, tmp_path / "absent"):
+        args = ["--dir", str(path)]
+        assert main(args) == 2
+        monkeypatch.setattr(sys, "argv", ["check_katex", *args])
+        with pytest.raises(SystemExit) as result:
+            check_katex.main()
+        assert result.value.code == 2
+
+
 def test_format_verification_skips_code_but_checks_real_math(tmp_path):
     from verify.format_verify.script.format_verify import check_katex
     path = tmp_path / 'mixed.md'

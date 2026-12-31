@@ -677,11 +677,11 @@ def print_result(r):
         if findings:
             if key == "content_errors":
                 problems += 1
-            print(f"\nU-LAYER CONTENT [{level}] ({len(findings)}) 单元与成稿对账")
-            for finding in findings[:12]:
+            print(f"\nU-LAYER CONTENT [{level}] ({len(findings)}) 单元衔接与成稿对账")
+            for finding in (findings[:12] if _det_abs else findings):
                 print(f"  {finding}")
-            if len(findings) > 12:
-                print("  完整清单见 verify_detail")
+            if len(findings) > 12 and _det_abs:
+                print(f"  完整清单见 {_det_abs}")
     if md_order:
         print(f"\nU-LAYER DELIVERED ORDER ({len(md_order)}) [WARN, non-blocking]: "
               f"**交付 md 文本里读到的**单元次序与原书页码矛盾（跨页/跨节错位）——manifest 全绿"
@@ -754,11 +754,8 @@ def print_result(r):
                    or f.get("severity") != "blocking"]
     if sb_findings:
         print(f"\nS-LAYER SECTION BOUNDARY ({len(sb_findings)}) [WARN, non-blocking]: "
-              f"节头附近存在**跨节内容错位 / 重复**（上一节尾巴落在新节标题之后、"
-              f"本节开头留在上一节末尾，或同段文本在边界两侧各一份）。"
-              f"修复 = 按印面把整块正文搬回所属单元，并同步该章 units/manifest，"
-              f"禁止直接手改交付 md；详情见 lib/section_boundary：")
-        for f in sb_findings[:40]:
+              f"请对照原页核对标题、跨节错位或重复。确认有误后同步修正对应单元、清单和成稿。")
+        for f in (sb_findings[:40] if _det_abs else sb_findings):
             if not isinstance(f, dict):
                 print(f"  ~ {f}")
                 continue
@@ -767,8 +764,8 @@ def print_result(r):
             kinds = ','.join(f.get('kinds') or [])
             print(f"  ~ §{f.get('section') or '?'} ({loc}:{ln}) [{kinds}] "
                   f"{(f.get('detail') or '')[:260]}")
-        if len(sb_findings) > 40:
-            print(f"  …（其余 {len(sb_findings) - 40} 条从略，全量见 verify_detail 旁路）")
+        if len(sb_findings) > 40 and _det_abs:
+            print(f"  …（其余 {len(sb_findings) - 40} 条从略，全量见 {_det_abs}）")
     elif sb_stats.get('unmeasured'):
         print(f"\nS-LAYER SECTION BOUNDARY [WARN/NO-EVIDENCE]: "
               f"{(sb_stats or {}).get('reason') or 'section_boundary_stats 为空'}")

@@ -119,8 +119,9 @@ def _section_node_names(raw, sec_key, label):
     """解析树里 key=sec_key 且 **type=section** 的节点名列表（键撞车时的定位真值）。"""
     try:
         tree = json.loads(raw)
-    except Exception:
-        raise Refuse("%s：key=%r 锚点重复命中且 JSON 解析失败，无法收窄（拒绝猜）" % (label, sec_key))
+    except (TypeError, ValueError) as exc:
+        raise Refuse("%s：key=%r 锚点重复命中且 JSON 解析失败，无法收窄（拒绝猜）"
+                     % (label, sec_key)) from exc
     found = []
 
     def walk(n):

@@ -134,6 +134,18 @@ class TestStaticInvariants(unittest.TestCase):
         """后者静默覆盖前者是 F811 类真缺陷，2026-11-12 已清零两处。"""
         root = Path(_ROOT)
         dups = []
+
+        def walk(node, path):
+            names = collections.defaultdict(list)
+            for ch in ast.iter_child_nodes(node):
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names[ch.name].append(ch.lineno)
+                elif isinstance(ch, (ast.If, ast.Try, ast.For, ast.While, ast.With)):
+                    walk(ch, path)
+            for n, lines in names.items():
+                if len(lines) > 1:
+                    dups.append((str(path.relative_to(root)), n, lines))
+
         skip = {"__pycache__", ".git", "node_modules", ".pytest_cache", ".ruff_cache"}
         for p in root.rglob("*.py"):
             if any(part in skip or part == "tests" for part in p.parts):
@@ -143,17 +155,7 @@ class TestStaticInvariants(unittest.TestCase):
             except (SyntaxError, UnicodeDecodeError):
                 continue
 
-            def walk(node, where):
-                names = collections.defaultdict(list)
-                for ch in ast.iter_child_nodes(node):
-                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                        names[ch.name].append(ch.lineno)
-                    elif isinstance(ch, (ast.If, ast.Try, ast.For, ast.While, ast.With)):
-                        walk(ch, where)
-                for n, lines in names.items():
-                    if len(lines) > 1:
-                        dups.append((str(p.relative_to(root)), n, lines))
-            walk(tree, "module")
+            walk(tree, p)
         self.assertEqual(dups, [], "同作用域重复定义: %s" % (dups[:5],))
 
     def test_all_layers_registered(self):

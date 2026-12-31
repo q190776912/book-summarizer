@@ -18,6 +18,11 @@
 import io
 import json
 import os
+import re
+
+from lib import boot
+
+boot.setup()
 
 # 桶名 → r 里的键。逐条与 report.print_result 的展示段对齐，新增非阻断桶时同步。
 # 阻断项（truly_missing / blocking / F 层 / U 层…）**不进旁路**：它们必须整条看，
@@ -87,17 +92,26 @@ def _plain(v):
     return v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
 
 
-def detail_path(extract_dir, md_file):
+def detail_path(extract_dir, md_file, chapter=None):
     """旁路文件的绝对路径；extract_dir 为空时返回 None（无落点，不猜）。
 
-    🔴 名字必须**不以 `.` / `_` 起头**（`lstrip("._")`）：按节拆分的章是并成
-    `._verify_merged_ch{N}_{lang}.md` 临时视图再验的，直接取它的 stem 会产出一批
-    `ls` / `glob("*.json")` 默认看不见的旁路——「机器可读」的产物反而要人记得加点
-    才找得到（茆诗松 8 章实测 7 个隐身心）。
+    按节合并的临时视图复用文件名，明细须按章、语种分开。
+    去掉开头的点和下划线，避免隐藏明细。单文件和旧式含章号的视图保持原名。
     """
     if not extract_dir or not md_file:
         return None
-    stem = os.path.splitext(os.path.basename(md_file))[0].lstrip("._")
+    stem = os.path.splitext(os.path.basename(md_file))[0]
+    # The temporary view is reused for every split chapter of a language.
+    # The durable receipt must be unique even when the path to the view is not.
+    merged = re.fullmatch(r"\._verify_merged_(view|pair)(?:-[\w-]+\.tmp)?(_[\w-]+)?", stem)
+    if merged and chapter is not None:
+        from data.book_structure.book_structure import chapter_label
+        label = chapter_label(chapter)
+        if not re.fullmatch(r"[\w.-]+", label):
+            return None
+        kind = "pair_" if merged[1] == "pair" else ""
+        stem = f"verify_merged_{kind}{label}{merged[2] or ''}"
+    stem = stem.lstrip("._")
     return os.path.join(extract_dir, SUBDIR, stem + ".json")
 
 
@@ -106,7 +120,7 @@ def dump(r):
 
     全部桶为空 → 不建目录、不写文件（收官书绝大多数章节如此，避免零信息产物）。
     """
-    path = detail_path(r.get("extract_dir"), r.get("md"))
+    path = detail_path(r.get("extract_dir"), r.get("md"), r.get("ch"))
     if not path:
         return None
     detail = {}
@@ -123,6 +137,8 @@ def dump(r):
         "counts": {k: len(v) for k, v in detail.items()},
         "detail": detail,
     }
+    if r.get("section_files"):
+        payload["section_files"] = [os.path.basename(p) for p in r["section_files"]]
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with io.open(path, "w", encoding="utf-8") as f:

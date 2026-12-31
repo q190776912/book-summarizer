@@ -329,7 +329,7 @@ def assign_chapter(det_all, ch, start, end, out_dir, pdf_path=None):
     existing_idx = load_figure_index(out_dir)
     protected = {e["file"] for e in existing_idx
                  if e.get("chapter") == ch and e.get("source") == "manual"}
-    for f in glob.glob(os.path.join(fig_dir, f"{_tag}_*")):
+    for f in glob.glob(os.path.join(glob.escape(fig_dir), f"{_tag}_*")):
         rel = "figure/" + os.path.basename(f)
         if rel not in protected:
             try:

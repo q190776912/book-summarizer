@@ -377,6 +377,29 @@ def source(ext, lang):
     return split.DONE_MARK.format(**u) + "\n", src / "intro.md"
 
 
+@pytest.mark.parametrize("units", [[], [{}], None, "bad"])
+def test_unusable_manifest_cannot_pass_audit_or_mark(ext, units):
+    put(ext / "book_structure/units/ch1/manifest.json", {"language": "en", "units": units})
+    assert not pe.write_chapters_present(ext.parent, ext)[0]
+    assert not pe.write_chapters_ok(ext.parent, ext)[0]
+
+
+def test_source_mark_and_merge_use_the_same_chapter_gate(ext):
+    marker, file = source(ext, "en")
+    file.write_text(marker + "Every group here is finite.", encoding="utf8")
+    manifest = file.with_name("manifest.json")
+    manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+    with patch("gate_units._render_check_chapter", return_value=["render failed"]) as render:
+        assert pe.write_chapters_present(ext.parent, ext)[0]
+        render.assert_not_called()
+        ok, detail = pe.write_chapters_ok(ext.parent, ext)
+        assert not ok and "render failed" in detail
+        render.assert_called_once()
+    assert pe.write_chapters_ok(ext.parent, ext)[0]
+    file.write_bytes(b"")
+    assert not pe.write_chapters_present(ext.parent, ext)[0]
+
+
 def test_translation_drift(ext):
     marker, src = source(ext, "en")
     src.write_text(marker + "Every group here is finite.", encoding="utf-8")
@@ -773,6 +796,7 @@ def ready_md(ext):
 
 def test_verify_does_not_pass_unrelated_delivery(ext, ready_md):
     assert _verify_cli("--all", ext, ext.parent) == 0
+    assert _verify_cli("--all", ext, ext.parent, "--only-lang", "en-US") == 0
     ready_md.write_text("# Chapter 1 Groups\n\nAn entirely different text.\n", encoding="utf8")
     assert _verify_cli("--all", ext, ext.parent) == 1
 
@@ -818,6 +842,22 @@ def test_many_chapter_fix_scopes_and_preflights_before_writes(ext, ready_md):
     assert _verify_cli("--all", ext, ext.parent, "--only-lang", "en") == 1
 
 
+def test_literal_brackets_in_book_directory_never_select_a_sibling(tmp_path):
+    from lib.snapshot_guard import _collect
+    from verify.script.verify_chapter import chapter_md_groups
+    book = tmp_path / "Book[2]"
+    for n, directory in enumerate((book, tmp_path / "Book2"), 1):
+        put(directory / "_extract" / f"page_{n:03}.json", {"page": n})
+        (directory / f"Chapter1_Book{n}.md").write_text(f"Book {n}", encoding="utf8")
+    ext = book / "_extract"
+    chapter = str(book / "Chapter1_Book1.md")
+    assert pe._page_nums(ext) == [1]
+    assert pe._md_group_lang(book, 1, "en") == [chapter]
+    assert chapter_md_groups(book, 1) == [[chapter]]
+    files = {Path(p) for p, _ in _collect(ext, book, include_pages=True)}
+    assert files == {Path(chapter), ext / "page_001.json"}
+
+
 def test_split_languages_and_original_names(ext):
     from flows.script.embed_figures import chap_mds
     from tools import split_chapters as sc
@@ -858,6 +898,53 @@ def test_failed_split_keeps_both_sources(ext):
             split_chapters.main()
         assert result.value.code
     assert set(ext.parent.glob("*.md")) == {en, zh}
+
+
+@pytest.mark.parametrize("numbers", [("1", "2", "1"), ("2", "1"), ("1", "1"), ("1", "3")])
+def test_split_refuses_reordered_or_unpaired_editions_before_writing(ext, numbers):
+    from tools import split_chapters
+    book = ext.parent
+    for filename, keys in [("Chapter1_3D_Geometry.md", ["1", "2"]), ("第1章_几何.md", numbers)]:
+        body = "# Chapter 1\n\n" + "".join(f"## §{k} Part\n\nText {k}.\n\n" for k in keys)
+        (book / filename).write_text(body, encoding="utf8")
+    original = {p: p.read_bytes() for p in book.glob("*.md")}
+    with patch.object(sys, "argv", ["split_chapters", str(book), "--threshold", "10"]):
+        with pytest.raises(SystemExit, match="节号"):
+            split_chapters.main()
+    assert {p: p.read_bytes() for p in book.glob("*.md")} == original
+
+
+def test_split_checks_already_split_language_and_ignores_fenced_headings(ext):
+    from tools import split_chapters as sc
+    book = ext.parent
+    md = book / "Chapter1_3D_Geometry.md"
+    assert sc.chapter_num_from_filename(md) == (1, "en")
+    md.write_text("# Geometry\n\n## §1 One\n\n~~~md\n## §3 Demo\n~~~\n\n## §2 Two\n\nEnd.",
+                  encoding="utf-8-sig")
+    (book / "第1章_1_甲.md").write_text("甲", encoding="utf8")
+    with patch.object(sys, "argv", ["split_chapters", str(book)]):
+        with pytest.raises(SystemExit, match="节号"):
+            sc.main()
+        assert md.exists() and len(list(book.glob("*.md"))) == 2
+        (book / "第1章_2_乙.md").write_text("乙", encoding="utf8")
+        sc.main()
+    files = sorted(book.glob("Chapter*.md"))
+    assert [p.name for p in files] == ["Chapter1_1_One.md", "Chapter1_2_Two.md"]
+    assert all(p.read_text(encoding="utf8").startswith("# Geometry\n") for p in files)
+    assert "## §3 Demo" in files[0].read_text(encoding="utf8")
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_single_language_delivery_conflicts_block_audit_and_verify(ext, ready_md, mixed):
+    first = ext.parent / "Chapter1_1.1_Groups.md"
+    if not mixed:
+        ready_md.rename(first)
+    (ext.parent / "Chapter1_1.1_Old.md").write_text("stale", encoding="utf8")
+    assert not pe.merge_source_present(ext.parent, ext)[0]
+    assert _verify_cli("--all", ext, ext.parent) == 1
+    with patch("verify.script.verify_chapter.fix_all_layers") as fix:
+        assert _verify_cli("--all", ext, ext.parent, "--fix", "--fix-force") == 1
+        fix.assert_not_called()
 
 
 def test_archive_keeps_both_generations(ext):

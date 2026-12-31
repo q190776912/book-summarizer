@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 
-from lib.delivery_names import section_number, section_sort
+from lib.delivery_names import layout_problem, section_number, section_sort
 from lib.translation_targets import targets, units_for, language
 
 from data.book_structure.book_structure import (
@@ -152,9 +152,9 @@ def _contract_unit_orphans(contract_path, manifest_path, ch_key):
     """
     try:
         import json as _json
-        with open(contract_path, encoding="utf-8") as f:
+        with open(contract_path, encoding="utf-8-sig") as f:
             contract = _json.load(f)
-        with open(manifest_path, encoding="utf-8") as f:
+        with open(manifest_path, encoding="utf-8-sig") as f:
             man = _json.load(f)
         units = (man.get("units") if isinstance(man, dict) else man) or []
         from gate_units import _check_contract_unit_coverage
@@ -180,7 +180,7 @@ class physical_evidence:
     @staticmethod
     def _page_nums(d):
         nums = []
-        for f in glob.glob(os.path.join(d, "page_*.json")):
+        for f in glob.glob(os.path.join(glob.escape(d), "page_*.json")):
             base = os.path.basename(f)
             try:
                 nums.append(int(base[len("page_"):-len(".json")]))
@@ -246,7 +246,7 @@ class physical_evidence:
         if not os.path.exists(p):
             return False, "缺 chapter_map.json"
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = json.load(open(p, encoding="utf-8-sig"))
         except Exception as e:
             return False, f"chapter_map.json 非法 JSON: {e}"
         # 支持的章节映射形式（与 data/chapter_map.load_chapter_map_raw 对齐，
@@ -296,7 +296,7 @@ class physical_evidence:
         if not os.path.exists(p):
             return False, "缺 verify_config.json"
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = json.load(open(p, encoding="utf-8-sig"))
         except Exception as e:
             return False, f"verify_config.json 非法 JSON: {e}"
         # verify_config.json 支持外层 map 格式（kind 路由：
@@ -323,7 +323,7 @@ class physical_evidence:
         if not os.path.exists(cmap):
             return False, "缺 chapter_map.json（config 步未生成）"
         try:
-            with open(cmap, encoding="utf-8") as f:
+            with open(cmap, encoding="utf-8-sig") as f:
                 raw = json.load(f)
         except Exception as e:
             return False, "chapter_map.json 非法 JSON: %s" % e
@@ -388,7 +388,7 @@ class physical_evidence:
                 reports_missing.append(k)
                 continue
             try:
-                r = json.load(open(rp, encoding="utf-8"))
+                r = json.load(open(rp, encoding="utf-8-sig"))
             except Exception:
                 reports_missing.append(k)
                 continue
@@ -454,7 +454,7 @@ class physical_evidence:
     def _count_md(book_dir, prefix):
         import re
         n = 0
-        for f in glob.glob(os.path.join(book_dir, "*.md")):
+        for f in glob.glob(os.path.join(glob.escape(book_dir), "*.md")):
             b = os.path.basename(f)
             # 英文源版：ChapterN_*.md；附录单元：AppendixX_*.md（结构契约名含 "Appendix X"）
             if re.match(r"^Chapter\d", b) or re.match(r"^Appendix[A-Z]", b):
@@ -498,7 +498,7 @@ class physical_evidence:
                 pats = ["附录.md", "附录_*.md", "Appendix.md", "Appendix_*.md"]
         files = []
         for p in pats:
-            files.extend(glob.glob(os.path.join(book_dir, p)))
+            files.extend(glob.glob(os.path.join(glob.escape(book_dir), p)))
         uniq = sorted(set(files))
         merged = [f for f in uniq if physical_evidence._sec_num(f) is None]
         if merged:
@@ -752,7 +752,8 @@ class physical_evidence:
 
     @staticmethod
     def _units_gate_ok(units_dir, manifest, ch_key=None, translation=False):
-        """单元门控核心判定（内联，避免 import 耦合）：每单元文件存在、首行
+        """旧版逐文件检查，保留给离线调用。正式落账和拼接都走 gate_chapter。
+        每单元文件存在、首行
         DONE、**质量校验通过**（写对，非仅重写）。返回 (ok, problems)。
 
         🔴 `translation=True`（译单元目录）必须与 `gate_units.gate_chapter` 的
@@ -849,7 +850,7 @@ class physical_evidence:
             _formula_on = False
             try:
                 with open(os.path.join(_ext, "verify_config.json"),
-                          encoding="utf-8") as _vf:
+                          encoding="utf-8-sig") as _vf:
                     _vc = json.load(_vf)
 
                 def _has_formula_map(nd):
@@ -889,7 +890,7 @@ class physical_evidence:
                 problems.append("缺失单元文件 %s（%s %s）" % (u["file"], u["type"], u["key"]))
                 continue
             try:
-                with open(up, encoding="utf-8", newline="") as f:
+                with open(up, encoding="utf-8-sig", newline="") as f:
                     raw = f.read().replace("\r\n", "\n")
             except Exception:
                 problems.append("单元 %s 读取失败" % u["file"])
@@ -917,7 +918,7 @@ class physical_evidence:
                         try:
                             from data.book_structure.book_structure import (
                                 chapter_tag_map)
-                            with open(cpath, encoding="utf-8") as cf:
+                            with open(cpath, encoding="utf-8-sig") as cf:
                                 expected = chapter_tag_map(json.load(cf)).get(
                                     str(u["key"]))
                         except Exception:
@@ -938,7 +939,7 @@ class physical_evidence:
                     src_text = None
                     try:
                         if cpath and os.path.exists(cpath):
-                            with open(cpath, encoding="utf-8") as cf:
+                            with open(cpath, encoding="utf-8-sig") as cf:
                                 src_text = _quality.unit_source_map(
                                     json.load(cf)).get(str(u["key"]))
                     except Exception:
@@ -963,6 +964,24 @@ class physical_evidence:
         return (len(problems) == 0, problems)
 
     @staticmethod
+    def _present_unit_files(folder, manifest, label):
+        """轻量检查源、译单元清单及文件，空清单不能证明产物仍在。"""
+        units = manifest.get("units") if isinstance(manifest, dict) else None
+        if not isinstance(units, list) or not units:
+            raise ValueError(f"{folder}/manifest.json 缺少非空 units 列表")
+        seen = set()
+        for unit in units:
+            name = unit.get("file") if isinstance(unit, dict) else None
+            if (not isinstance(name, str) or not name.endswith(".md") or
+                    os.path.basename(name) != name or os.path.normcase(name) in seen):
+                raise ValueError(f"{folder} {label}记录无效或重复：{name!r}")
+            seen.add(os.path.normcase(name))
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path) or not os.path.getsize(path):
+                raise ValueError(f"缺少或已清空{label} {path}")
+        return len(units)
+
+    @staticmethod
     def write_chapters_present(book_dir, extract_dir):
         """轻量「产物在位」判据：每章 units/manifest.json 齐备、且清单列出的单元文件都在盘。
 
@@ -976,29 +995,14 @@ class physical_evidence:
         keys = _chapter_map_keys(ex)
         if not keys:
             return False, "缺 chapter_map.json（config 步未完成）"
-        missing_manifest, missing_files, total = [], [], 0
+        total = 0
         for k in keys:
             ud = os.path.join(ex, "book_structure", "units", unit_dir_name(k))
-            mp = os.path.join(ud, "manifest.json")
-            if not os.path.exists(mp):
-                missing_manifest.append(k)
-                continue
             try:
-                manifest = json.load(open(mp, encoding="utf-8"))
-            except Exception:
-                missing_manifest.append(k)
-                continue
-            for u in manifest.get("units") or []:
-                f = u.get("file")
-                if not f:
-                    continue
-                total += 1
-                if not os.path.exists(os.path.join(ud, f)):
-                    missing_files.append("%s/%s" % (unit_dir_name(k), f))
-        if missing_manifest:
-            return False, f"{len(missing_manifest)} 章缺 units/manifest.json: {missing_manifest[:4]}"
-        if missing_files:
-            return False, f"缺 {len(missing_files)} 个单元文件: {missing_files[:4]}"
+                manifest = physical_evidence._src_manifest(ex, k)
+                total += physical_evidence._present_unit_files(ud, manifest, "单元文件")
+            except (OSError, ValueError) as exc:
+                return False, f"{chapter_label(k)} 单元在位复核失败：{exc}"
         return True, f"{len(keys)} 章 {total} 个单元文件齐备（轻量在位复核，未重跑质量门控）"
 
     @staticmethod
@@ -1017,33 +1021,23 @@ class physical_evidence:
         keys = _chapter_map_keys(ex)
         if not keys:
             return False, "缺 chapter_map.json（config 步未完成）"
-        gate_fail, no_units, empty_units = [], [], []
+        # 落账与正式拼接必须调用同一章级入口。仅逐文件检查会放过空章、
+        # 跨单元重复、清单脱账和真实 KaTeX 渲染错误。
+        reviews = []
+        try:
+            from gate_units import gate_chapter
+        except Exception as exc:
+            return False, f"无法加载 gate_units：{exc}"
         for k in keys:
-            units_dir = os.path.join(ex, "book_structure", "units", unit_dir_name(k))
-            mpath = os.path.join(units_dir, "manifest.json")
-            if not os.path.exists(mpath):
-                no_units.append(k)
-                continue
+            notes = []
             try:
-                manifest = json.load(open(mpath, encoding="utf-8"))
-            except Exception:
-                gate_fail.append((k, "manifest 非法 JSON"))
-                continue
-            ok_g, gprob = physical_evidence._units_gate_ok(units_dir, manifest, ch_key=k)
-            if not ok_g:
-                gate_fail.append((k, gprob[0] if gprob else "门控未通过"))
-                continue
-            if not (manifest.get("units") or []):
-                empty_units.append(k)
-        if no_units:
-            return False, (f"{len(no_units)} 章缺 units/manifest.json"
-                           f"（先跑 draft 步拆分单元）: {no_units[:4]}")
-        if gate_fail:
-            k, prob = gate_fail[0]
-            return False, (f"{len(gate_fail)} 章单元门控未通过（须逐个把单元改好、"
-                           f"DONE + 质量校验通过后重跑 gate_units）: {chapter_label(k)} {prob}")
-        note = f"；{len(empty_units)} 章单元清单为空: {empty_units[:4]}" if empty_units else ""
-        return True, f"{len(keys)} 章单元门控全部通过（每 item 改好，一个不漏）{note}"
+                ok, detail = gate_chapter(ex, k, review=notes)
+            except Exception as exc:
+                return False, f"{chapter_label(k)} 单元门控执行失败：{exc}"
+            if not ok:
+                return False, detail
+            reviews.extend(f"\n  [复核] {chapter_label(k)} {note}" for note in notes)
+        return True, f"{len(keys)} 章单元门控全部通过" + "".join(reviews)
 
     # ---- 翻译单元证据（清单 + 门控 + 同构闸） ----
 
@@ -1054,8 +1048,10 @@ class physical_evidence:
         if not os.path.exists(p):
             return None
         try:
-            return json.load(open(p, encoding="utf-8"))
-        except Exception:
+            with open(p, encoding="utf-8-sig") as f:
+                manifest = json.load(f)
+            return manifest if isinstance(manifest, dict) else None
+        except (OSError, ValueError):
             return None
 
     @staticmethod
@@ -1083,9 +1079,7 @@ class physical_evidence:
                         manifest = json.load(f)
                     if manifest.get("language", None if deep else lang) != lang or not manifest.get("units"):
                         return False, f"{folder} 缺单元或目标语言错误"
-                    for u in manifest["units"]:
-                        if not os.path.isfile(os.path.join(folder, u["file"])):
-                            return False, f"{folder} 缺译文单元文件 {u['file']}"
+                    physical_evidence._present_unit_files(folder, manifest, "译文单元文件")
                     total += 1
                 if deep and languages:
                     from gate_units import gate_chapter
@@ -1137,15 +1131,10 @@ class physical_evidence:
         pats += [p.replace("_*.md", ".md") for p in pats if p.endswith("_*.md")]
         files = []
         for p in pats:
-            files.extend(glob.glob(os.path.join(book_dir, p)))
-        uniq = sorted(set(files))
-        merged = [f for f in uniq if physical_evidence._sec_num(f) is None]
-        if merged:
-            return merged
-        secs = [(f, physical_evidence._sec_num(f)) for f in uniq]
-        secs = [(f, n) for f, n in secs if n]
-        secs.sort(key=lambda x: section_sort(x[1]))
-        return [f for f, _ in secs]
+            files.extend(glob.glob(os.path.join(glob.escape(book_dir), p)))
+        # 不让一份合并稿遮住同语种的节文件，交给 layout_problem 一并核对。
+        uniq = sorted(f for f in set(files) if os.path.isfile(f))
+        return sorted(uniq, key=lambda f: section_sort(n) if (n := section_number(f)) else ())
 
     @staticmethod
     def _oversized_merged_md(md_files):
@@ -1217,7 +1206,7 @@ class physical_evidence:
         if not os.path.exists(contract_path):
             return None
         try:
-            contract = json.load(open(contract_path, encoding="utf-8"))
+            contract = json.load(open(contract_path, encoding="utf-8-sig"))
         except Exception as exc:
             # 🔴 契约存在却读不出来（损坏 / 编码错误）不能静默放行：调用方用
             # `if miss:` 判空，返回 None 会让「骨架节 / 编号项在位」证据闸整章
@@ -1234,7 +1223,7 @@ class physical_evidence:
         ignore_path = os.path.join(ex, f"ignore_{chapter_label(k)}.json")
         if os.path.exists(ignore_path):
             try:
-                ignore_data = json.load(open(ignore_path, encoding="utf-8"))
+                ignore_data = json.load(open(ignore_path, encoding="utf-8-sig"))
                 if isinstance(ignore_data, dict):
                     ignore_set = set(ignore_data.keys())
                 elif isinstance(ignore_data, list):
@@ -1262,8 +1251,10 @@ class physical_evidence:
             src = physical_evidence._src_manifest(ex, k)
             if src is None:
                 return False, f"{chapter_label(k)} 缺源 manifest，无法判断交付语言"
-            src_lang = (src.get("language") or "cn").lower()
-            src_lang = language(src_lang)
+            try:
+                src_lang = language(src.get("language"))
+            except ValueError as exc:
+                return False, f"{chapter_label(k)} 源 manifest 语种无效：{exc}"
             groups = [(src_lang, physical_evidence._md_group_lang(book_dir, k, src_lang))]
             if want_tgt:
                 for target in targets(src_lang):
@@ -1273,6 +1264,8 @@ class physical_evidence:
                 if not md_files:
                     missing.append((k, lang))
                     continue
+                if issue := layout_problem(md_files):
+                    return False, f"{chapter_label(k)} [{lang}] {issue}，请核对交付文件。"
                 if _is_num:
                     ov = physical_evidence._oversized_merged_md(md_files)
                     if ov:
@@ -1398,9 +1391,9 @@ class physical_evidence:
         figdir = os.path.join(book_dir, "figure")
         if os.path.isdir(figdir):
             return True, "figure 目录存在"
-        for f in glob.glob(os.path.join(book_dir, "*.md")):
+        for f in glob.glob(os.path.join(glob.escape(book_dir), "*.md")):
             try:
-                txt = open(f, encoding="utf-8").read()
+                txt = open(f, encoding="utf-8-sig").read()
             except Exception:
                 continue
             if "![" in txt or "](figure/" in txt:

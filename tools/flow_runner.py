@@ -219,7 +219,7 @@ def cmd_mark(book_dir, flow, step, extract_dir=None):
 def _default_pdf(book_dir):
     """未显式 ``--pdf`` 时取书目录里的 PDF，避免契约里 ``{pdf}`` 占位为空。"""
     try:
-        cands = sorted(glob.glob(os.path.join(book_dir, "*.pdf")))
+        cands = sorted(glob.glob(os.path.join(glob.escape(book_dir), "*.pdf")))
     except Exception:
         cands = []
     return cands[0] if cands else ""
@@ -249,7 +249,7 @@ def cmd_run(book_dir, flow, step, pdf=None, extract_dir=None):
     kind, spec = RUN_COMMANDS.get(f"{flow}.{step}", ("agent", "(无命令，按文档手动)"))
     if kind == "cmd":
         if (flow, step) == ("extract", "extract_text"):
-            pdfs = glob.glob(os.path.join(book_dir, "*.pdf"))
+            pdfs = glob.glob(os.path.join(glob.escape(book_dir), "*.pdf"))
             if not pdf and len(pdfs) != 1:
                 print("请用 --pdf 明确指定本册 PDF。")
                 return 2

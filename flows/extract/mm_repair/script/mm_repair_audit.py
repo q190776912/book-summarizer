@@ -282,16 +282,16 @@ def parse_recheck_spec(spec):
     """
     raw = spec
     if os.path.isfile(spec):
-        with open(spec, encoding="utf-8") as f:
+        with open(spec, encoding="utf-8-sig") as f:
             raw = f.read()
     try:
         doc = json.loads(raw)
-    except Exception as e:                                  # noqa: BLE001
+    except (TypeError, ValueError) as e:
         raise ValueError("--recheck 既不是 JSON 也不是可读文件路径: %r (%s)"
-                         % (spec[:60], e))
+                         % (str(spec)[:60], e)) from e
     if isinstance(doc, dict):
         items = doc.get("entries")
-        if items is None:
+        if not isinstance(items, list):
             raise ValueError('--recheck JSON 必须是列表或 {"entries":[...]}')
     elif isinstance(doc, list):
         items = doc
@@ -312,9 +312,11 @@ def parse_recheck_spec(spec):
         if pno is None or not key:
             raise ValueError("--recheck 条目缺 page/key：%r" % (it,))
         try:
+            if isinstance(pno, bool) or (isinstance(pno, float) and not pno.is_integer()):
+                raise ValueError(f"expected integer page, got {pno!r}")
             pno_i = int(pno)
-        except (TypeError, ValueError):
-            raise ValueError("--recheck 页号非整数：%r" % (pno,))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("--recheck 页号非整数：%r" % (pno,)) from exc
         kind, _sep, idx = str(key).partition(":")
         if kind not in ("text", "formula") or not idx.isdigit():
             raise ValueError("--recheck 条目 key 须为 text:N / formula:N：%r" % key)
@@ -395,7 +397,7 @@ def audit(pdf_path, extract_dir, text_thresh, formula_conf, src_dpi, dpi,
         raise ValueError(f"PDF 与本轮 OCR 不匹配，应使用 {state['pdf']}")
     pending = set(state.get("pending", []))
     audited = set()
-    page_files = sorted(glob.glob(os.path.join(extract_dir, "page_*.json")))
+    page_files = sorted(glob.glob(os.path.join(glob.escape(extract_dir), "page_*.json")))
     if not page_files:
         print("MM_AUDIT: no page_*.json found, nothing to do")
         return 0

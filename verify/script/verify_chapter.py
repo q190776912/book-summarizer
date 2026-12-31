@@ -30,6 +30,7 @@ Referenced by write-source 步骤 8（批量校验硬闸）。
 import os
 import sys
 import atexit
+import tempfile
 from pathlib import Path
 
 for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
@@ -94,7 +95,8 @@ def _fix_disabled_hint(md_file):
           '不配对时即使 --fix-force 也拒绝运行。）')
 
 
-from lib.delivery_names import edition, merged_key, section_number as _section_num_from_filename, section_sort
+from lib.delivery_names import (delivery_key, edition, layout_problem, merged_key,
+                                section_number as _section_num_from_filename, section_sort)
 from data.book_structure.book_structure import chapter_label, chapter_ordinal
 
 
@@ -188,7 +190,7 @@ def chapter_md_groups(book_dir, ch):
     grouped = {}
     for merged_pat, sec_pat in pats:
         for pattern in dict.fromkeys((merged_pat, sec_pat)):
-            for file in sorted(glob.glob(os.path.join(book_dir, pattern))):
+            for file in sorted(glob.glob(os.path.join(glob.escape(book_dir), pattern))):
                 number = _section_num_from_filename(file)
                 if number is None and pattern != merged_pat:
                     continue
@@ -205,15 +207,26 @@ _MERGED_VIEW_LANG = re.compile(r"^\._verify_merged_(?P<label>.+)_(?P<lang>[a-z]{
 # 旧实现每组新建+删除一个文件，52 章的书在单条命令内累计 ~100 次删除，触发宿主
 # safe-delete 50 次批量确认墙，verify 中途退出、日志无 PASS 行（假失败）。
 _TMP_VIEWS = set()
+_VIEW_SLOTS = {}
+
+
+def _owns_view(path, created):
+    try:
+        return path in _TMP_VIEWS and os.path.samestat(created, os.lstat(path))
+    except OSError:
+        return False
 
 
 def _cleanup_tmp_views():
-    for p in list(_TMP_VIEWS):
+    for p, created in _VIEW_SLOTS.values():
+        if not _owns_view(p, created):
+            continue
         try:
             os.remove(p)
         except OSError:
             pass
     _TMP_VIEWS.clear()
+    _VIEW_SLOTS.clear()
 
 
 atexit.register(_cleanup_tmp_views)
@@ -243,7 +256,7 @@ def _group_lang(grp):
     return m.group('lang') if m else None
 
 
-def duplicate_merged_deliveries(book_dir):
+def duplicate_merged_deliveries(book_dir, *, include_sections=False):
     """返回 [(语种, 章前缀, [文件名…])]：同一章同语种存在 ≥2 份**合并稿**。
 
     交付契约是每个 (章, 语种) 只有一种形态：要么一份合并稿，要么一组节文件
@@ -257,25 +270,34 @@ def duplicate_merged_deliveries(book_dir):
     判据跨语料普查校准（50 书 / 全部章前缀桶）：命中 1 组，即 IntroDS 第9章 本身，
     零假阳。
     """
+    # 正式全书校验还要排除同号节文件、合并稿与拆分稿并存。
+    key_for = delivery_key if include_sections else merged_key
     buckets = {}
     for fn in sorted(os.listdir(book_dir)):
-        key = merged_key(fn)
-        if key:
+        key = key_for(fn)
+        if key and os.path.isfile(os.path.join(book_dir, fn)):
             buckets.setdefault(key, []).append(fn)
     return [(lang, head, names) for (lang, head), names in sorted(buckets.items())
-            if len(names) > 1]
+            if layout_problem(names)]
+
+
+def _delivery_layout_ok(book_dir, lang):
+    conflicts = [row for row in duplicate_merged_deliveries(book_dir, include_sections=True)
+                 if not lang or row[0] == lang]
+    for language, head, names in conflicts:
+        print(f"[verify] BLOCKED: {head}({language}) {layout_problem(names)} {names}")
+    if conflicts:
+        print("请核对交付文件，保留一种形态。重复文件可先用 split_chapters.py --reconcile --dry-run 检查。")
+    return not conflicts
 
 
 def _norm_lang(token):
-    """归一化语言标记：zh/cn → 'cn'，en → 'en'，其余（含 None/空）→ None。"""
-    if not token:
+    """与 manifest 和合并器共用语种别名，空值与非法值由调用方处理。"""
+    from lib.translation_targets import language
+    try:
+        return language(token)
+    except ValueError:
         return None
-    t = str(token).strip().lower()
-    if t in ('cn', 'zh', 'zh-cn', 'zh_hans', '中文'):
-        return 'cn'
-    if t in ('en', 'english'):
-        return 'en'
-    return t if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)*", t) else None
 
 
 def _merge_section_files(section_files):
@@ -313,10 +335,29 @@ def _merged_temp_path(book_dir, ch, section_files, kind='view'):
     suffix = f'_{lang}' if lang else ''
     # kind 区分主视图 / 译组配对视图，避免互相覆盖；label 段仍能被
     # _MERGED_VIEW_LANG 读回语种（只要求末尾 _cn / _en）。
-    tmp = os.path.join(book_dir, f'._verify_merged_{kind}{suffix}.md')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(_merge_section_files(section_files))
-    _TMP_VIEWS.add(tmp)
+    content = _merge_section_files(section_files)
+    slot = os.path.abspath(os.path.join(book_dir, f'._verify_merged_{kind}{suffix}.md'))
+    current = _VIEW_SLOTS.get(slot)
+    if current and _owns_view(*current):
+        tmp, created = current
+        stream = open(tmp, 'r+', encoding='utf-8')
+    else:
+        # 同书并发校验或已有同名文件时，不能覆盖或清理别人的视图。
+        tmp = slot
+        try:
+            stream = open(tmp, 'x', encoding='utf-8')
+        except FileExistsError:
+            fd, tmp = tempfile.mkstemp(dir=book_dir, prefix=f'._verify_merged_{kind}-',
+                                       suffix=f'.tmp{suffix}.md')
+            stream = os.fdopen(fd, 'w', encoding='utf-8')
+        created = os.fstat(stream.fileno())
+        _TMP_VIEWS.add(tmp)
+        _VIEW_SLOTS[slot] = tmp, created
+    with stream:
+        if not os.path.samestat(created, os.fstat(stream.fileno())):
+            raise OSError(f"校验临时视图已被替换，拒绝覆盖：{tmp}")
+        stream.truncate(0)
+        stream.write(content)
     return tmp
 
 
@@ -527,6 +568,8 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
     if only_lang and not _norm_lang(only_lang):
         raise ConfigError(f"未知语种 {only_lang}")
     only_lang = _norm_lang(only_lang)
+    if not _delivery_layout_ok(book_dir, only_lang):
+        return False
     loader = _make_loader(ext, book_dir, extra_ignore=extra_ignore,
                           manual_override=manual_override)
     if not loader.chapters:
@@ -594,6 +637,8 @@ def verify_all(ext, book_dir, extra_ignore=None, only_lang=None,
                                extra_ignore=extra_ignore, src_pair_md=src_pair,
                                manual_override=manual_override)
             print(f"--- Chapter {ch}: {md_display} ---")
+            if len(grp) > 1:
+                r["section_files"] = list(grp)
             status = print_result(r)
             r['status'] = status
             r['md'] = md_display
@@ -818,7 +863,7 @@ def _main_impl():
     prime_chapter_kinds(ext)
     # 预检模式只能读，优先于一切修复逻辑。
     if opts.preflight:
-        files = ([f for f in sorted(glob.glob(os.path.join(book_dir, '*.md')))
+        files = ([f for f in sorted(glob.glob(os.path.join(glob.escape(book_dir), '*.md')))
                   if not lang or _group_lang([f]) == lang] if opts.all else [md])
         ok = files and print_preflight(files, label='--all' if opts.all else chapter_label(ch))
         sys.exit(0 if ok else 1)
@@ -827,17 +872,11 @@ def _main_impl():
     if manual and not os.path.isfile(manual):
         parser.error(f"--manual 指向的文件不存在：{manual}")
     extra = list(load_ignore(opts.ignore)) + list(load_ignore_fig(opts.ignore_figure))
-    if opts.all:
-        dups = [d for d in duplicate_merged_deliveries(book_dir) if not lang or d[0] == lang]
-        if dups:
-            for language, head, names in dups:
-                print(f"[verify] BLOCKED: {head}({language}) 存在重复交付 {names}")
-            print(f'检查 python tools/split_chapters.py "{book_dir}" --reconcile --dry-run')
-            sys.exit(1)
-
     if opts.fix and not opts.fix_force:
         _fix_disabled_hint(book_dir if opts.all else md)
     if opts.fix and opts.fix_force:
+        if opts.all and not _delivery_layout_ok(book_dir, lang):
+            sys.exit(1)
         loader = _make_loader(ext, book_dir, extra_ignore=extra, manual_override=manual)
         selected = [(ch, md)] if not opts.all else [
             (info.ch, file) for info in loader.chapters.values()

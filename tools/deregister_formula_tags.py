@@ -163,7 +163,7 @@ def read_text(path):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise Refuse("%s：不是 UTF-8（%s），拒绝改写" % (path, e))
+        raise Refuse("%s：不是 UTF-8（%s），拒绝改写" % (path, e)) from e
     if text.encode("utf-8") != raw:
         raise Refuse("%s：UTF-8 复演与原字节不符，拒绝改写" % path)
     return text
@@ -663,9 +663,9 @@ def main(argv=None):
             # 两类锚点都没有才拒——「⑭ 因锚点失明」这个前提就不能凭空声称。
             try:
                 _lo, _hi = int(tree.get("page_start")), int(tree.get("page_end"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
                 raise Refuse("--false-anchor 需要该章契约带页窗：判「假锚」要在页窗里取回原块，"
-                             "没有页窗就没有可核对的证据")
+                             "没有页窗就没有可核对的证据") from exc
             locs = anchor_locations(page_ld, _lo, _hi)
             for num in [n for n in nums if n not in condemned]:
                 d = locs.get(num) or {"paren": {}, "bare": {}}

@@ -70,6 +70,15 @@ class TestParseRecheckSpec(unittest.TestCase):
         spec = '{"entries": ["209:formula:0"]}'
         self.assertEqual(ma.parse_recheck_spec(spec), [(209, "formula:0", "")])
 
+    def test_recheck_refuses_wrong_page_coercion_and_reports_parse_cause(self):
+        for bad in ('not json', '[{"page": true, "key": "text:1"}]',
+                    '[{"page": 209.8, "key": "text:1"}]', '["bad:text:0"]'):
+            with self.assertRaises(ValueError, msg=bad) as ctx:
+                ma.parse_recheck_spec(bad)
+            self.assertIsInstance(ctx.exception.__cause__, (TypeError, ValueError))
+        with self.assertRaises(ValueError):
+            ma.parse_recheck_spec('{"entries":{"209:text:1": true}}')
+
     def test_malformed_all_raise(self):
         for bad in ('not json', '[123]', '["209"]', '["209:bogus:1"]',
                     '{"page": 209, "key": "text:1"}', '[]',

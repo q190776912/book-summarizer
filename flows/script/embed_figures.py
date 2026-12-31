@@ -89,7 +89,7 @@ def page_px_width(book_dir, page, dpi=200):
     if key in _PAGE_PX_CACHE:
         return _PAGE_PX_CACHE[key]
     val = None
-    pdfs = glob.glob(os.path.join(book_dir, "*.pdf"))
+    pdfs = glob.glob(os.path.join(glob.escape(book_dir), "*.pdf"))
     if pdfs:
         try:
             doc = fitz.open(pdfs[0])

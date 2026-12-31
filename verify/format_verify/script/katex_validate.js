@@ -6,7 +6,7 @@
 // (unbalanced braces, unsupported commands, bad \\ usage, etc.) that the
 // heuristic cannot see.
 //
-// Usage:  node katex_validate.js <markdown_file>
+// Usage:  node katex_validate.js <markdown_file>  (use - for stdin)
 // Exit 1 if any math block fails to render, else 0.
 const katex = require('katex');
 const fs = require('fs');
@@ -14,7 +14,7 @@ const fs = require('fs');
 const file = process.argv[2];
 if (!file) { console.error('Usage: node katex_validate.js <markdown_file>'); process.exit(2); }
 
-const text = fs.readFileSync(file, 'utf8');
+const text = fs.readFileSync(file === '-' ? 0 : file, 'utf8');
 const lines = text.split('\n');
 const errors = [];
 
@@ -100,11 +100,13 @@ for (let idx = 0; idx < lines.length; idx++) {
   }
 }
 
+if (mode === 'block') {
+  errors.push('line ' + startLine + ': unclosed display math ($$)');
+}
 if (errors.length) {
   console.log('KATEX RENDER ERRORS:');
   errors.forEach(e => console.log('  ' + e));
-  process.exit(1);
+  process.exitCode = 1;
 } else {
   console.log('KATEX RENDER OK');
-  process.exit(0);
 }

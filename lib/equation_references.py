@@ -8,6 +8,9 @@ import re
 
 _NUM = r"\d{1,4}(?:\.\d{1,4}){1,3}"
 _TAG = re.compile(r"(?<!\\)\\tag\*?\s*\{\s*(" + _NUM + r")\s*\}")
+_PART = re.compile(r"(?<!\\)\\tag\*?\s*\{\s*(" + _NUM + r")([a-z])\s*\}", re.I)
+_SECTION = re.compile(r"^#{2,4}\s*§?\s*(\d+(?:[.-]\d+)?)(?![\d.-])")
+_RESULT = re.compile(r"^\*\*\s*(" + _NUM + r")\s+[^*]{1,100}(?:公式|\bformula)[)）]?\s*\*\*", re.I)
 _REF = re.compile(r"(?:(?<![a-zA-Z0-9_.])|(?<=\beq\.)|(?<=\beqs\.))"
                   r"[(（]\s*(" + _NUM + r")\s*[)）]", re.I)
 _OMITTED = re.compile(r"^[(（]?(?:公式|式)\s*[(（]?\s*(" + _NUM + r")\s*[)）]?\s*[,，、]?\s*编号从略")
@@ -62,7 +65,8 @@ def reference_ignores(ext, chapter, global_ignore):
             local = None
         if isinstance(local, (dict, list)):
             keys.update(str(k) for k in local)
-    return {str(k).strip().split("#")[-1].replace("-", ".") for k in keys}
+    # Keep the section until we know where the candidate display occurs.
+    return {str(k).strip().replace("-", ".") for k in keys}
 
 
 def _blocks(text):
@@ -99,6 +103,9 @@ def equation_references(text, ignored=()):
     if "$$" not in text or (r"\tag" not in text and "编号从略" not in text):
         return []
     anchors, omitted, gaps = set(), {}, []
+    parts = defaultdict(set)
+    sections = {}
+    section = None
     introductions = defaultdict(set)
     refs = defaultdict(list)
     last = None
@@ -106,7 +113,12 @@ def equation_references(text, ignored=()):
     previous = ""
     after_display = False
     for line, display, body in _blocks(text):
+        if not display and (heading := _SECTION.match(body)):
+            section = heading[1].replace("-", ".")
+        sections[line] = section
         if not display:
+            if result := _RESULT.match(body):
+                anchors.add(result[1])
             if body == "<img>":
                 for m in _REF.finditer(previous):
                     if _DIAGRAM.search(previous[:m.start()]):
@@ -127,6 +139,8 @@ def equation_references(text, ignored=()):
             continue
 
         tags = _TAG.findall(body)
+        for number, suffix in _PART.findall(body):
+            parts[line, number].add(suffix.lower())
         anchors.update(tags)
         if not tags:
             # Allow a plain number attached to the equation or on a separate line.
@@ -156,10 +170,19 @@ def equation_references(text, ignored=()):
         previous = ""
         after_display = True
 
+    def exempt(num, lines):
+        return num in ignored or all(
+            sections[p] and f"{sections[p]}#{num}" in ignored for p in lines)
+
     findings = [(line, False, f"公式后注明式 ({num}) 编号从略，请核对是否应保留原页编号")
-                for num, line in omitted.items() if num not in anchors and num not in ignored]
+                for num, line in omitted.items() if num not in anchors and not exempt(num, [line])]
     for num, lo, hi, candidates in gaps:
         if num in anchors or num in omitted:
+            continue
+        group = defaultdict(set)
+        for p in candidates:
+            group[sections[p]].update(parts.get((p, num), ()))
+        if any({"a", "b"} <= suffixes for suffixes in group.values()):
             continue
         cites = [(p, explicit) for p, explicit in refs.get(num, ()) if lo - 40 <= p <= hi + 40]
         if not cites:
@@ -172,9 +195,10 @@ def equation_references(text, ignored=()):
         strong = [p for p, explicit in cites if explicit and p > candidates[-1]]
         if not strong and len(cites) < 2:
             continue
-        blocking = bool(strong and len(candidates) == 1 and num not in ignored)
+        waived = exempt(num, candidates)
+        blocking = bool(strong and len(candidates) == 1 and not waived)
         where = "、".join(map(str, candidates[:5]))
-        note = "（已登记豁免，仅复核引用）" if num in ignored else ""
+        note = "（已登记豁免，仅复核引用）" if waived else ""
         findings.append((strong[0] if strong else cites[-1][0], blocking,
                          f"正文引用 ({num})，相邻公式编号之间有未标号公式（第 {where} 行），"
                          f"请核对原页及编号归属{note}"))

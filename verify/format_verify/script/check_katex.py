@@ -610,21 +610,21 @@ def main():
     fix = '--fix' in sys.argv
     args = [a for a in sys.argv[1:] if a != '--fix']
 
-    if not args:
+    if not args or args[0] in ("--help", "-h"):
         print("Usage: python check_katex.py <markdown_file> [--fix]")
         print("       python check_katex.py --dir <directory> [--fix]")
-        sys.exit(1)
+        sys.exit(0 if args else 1)
 
     if args[0] == '--dir':
-        if len(args) < 2:
+        if len(args) != 2:
             print("ERROR: --dir requires a directory path")
             sys.exit(2)
         directory = args[1]
-        pattern = os.path.join(directory, '*.md')
+        pattern = os.path.join(glob.escape(directory), '*.md')
         md_files = sorted(glob.glob(pattern))
         if not md_files:
             print(f"No .md files found in {directory}")
-            sys.exit(0)
+            sys.exit(2)
         all_ok = True
         for md_file in md_files:
             print(f"\n--- {os.path.basename(md_file)} ---")

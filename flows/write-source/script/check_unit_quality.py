@@ -1506,6 +1506,10 @@ def check_body(utype, name, body, expected_tags=None, allow_extra=None,
     body_clean = "".join(lines)
 
     all_problems = _control_char_problems(body_clean)
+    from check_mathjax import lost_command_problems, scan_text as mathjax_issues
+    all_problems.extend(f"L{ln} {reason}" for ln, reason in lost_command_problems(body_clean))
+    all_problems.extend(f"L{ln} MathJax 不允许在 {env} 内使用 \\tag，请将编号移到环境外"
+                        for ln, env, _ in mathjax_issues(body_clean))
     if str(source_language or "").lower().replace("_", "-").split("-")[0] in ("en", "english"):
         all_problems.extend(f"L{n} {reason}" for n, reason in english_cleanup_risks(body_clean))
     line_list = body_clean.splitlines()

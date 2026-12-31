@@ -124,7 +124,7 @@ class Repairs(JsonData):
         stale text-layer candidate silently outrank the newer visual verdict.
         """
         parts = sorted({p for g in cls.PART_GLOBS
-                        for p in glob.glob(os.path.join(mm_dir, g))})
+                        for p in glob.glob(os.path.join(glob.escape(mm_dir), g))})
         if not parts:
             raise FileNotFoundError(f"MERGE: no {'/'.join(cls.PART_GLOBS)} found in {mm_dir}")
 

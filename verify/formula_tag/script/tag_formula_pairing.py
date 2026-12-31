@@ -33,7 +33,7 @@ MISPLACED。交付物里的正文与编号却是错配的，读者按号检索�
 import os
 import re
 import difflib
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 from page_json import PageJson
 from lib.page_dir import resolve_page_dir
@@ -201,6 +201,80 @@ def _labelcores(ncomp: Optional[int], lead: Optional[str]) -> str:
     return formula_num_core(ncomp, lead=lead or 'digit')
 
 
+class _FormulaLine(NamedTuple):
+    y: float
+    latex: str
+    half_height: float
+    left: float
+    right: float
+
+    @property
+    def width(self):
+        return self.right - self.left
+
+
+def _display_at(index, label_ys, lines, owners):
+    """合并最近标签名下的公式行，保留原识别顺序，逐字重复只记一次。"""
+    y, _num, half_height = label_ys[index]
+    cands = [(abs(row.y - y), i) for i, row in enumerate(lines)
+             if abs(row.y - y) <= _LABEL_MATCH_DX]
+    if not cands:
+        return ''
+    # Katok p669 (20.5.7) 的短行 i = u , s 比公式本身更近。保留原有的
+    # 碎片筛选，先在本号内筛，避免邻号的大公式把本号较窄的行挤掉。
+    subst = [(d, i) for d, i in cands if len(norm_math(lines[i].latex)) >= 8]
+    local = [(d, i) for d, i in subst if owners[i] == index]
+    # 共享 array 较靠近另一个编号时，本号可能只剩下邻段里的行内式。
+    # 没有本号的行触及标签框时，仍按整个窗口寻找主行。
+    if not any(d <= half_height + lines[i].half_height for d, i in local):
+        local = []
+    group = local or subst or cands
+    widest = max(lines[i].width for _d, i in group)
+    wide = [(d, i) for d, i in group if lines[i].width >= 0.5 * widest] or group
+    distance, anchor_idx = min(wide)
+    anchor = lines[anchor_idx]
+    # 多个标签共用一条 array 或主行离标签较远时，沿用单行兜底。
+    if not local or distance > half_height + anchor.half_height:
+        return anchor.latex
+    # 同一行可能被识别两次，两个转写甚至用了不同的箭头命令。
+    # 中心落在已选行的纵向范围内时，不把它当作另一行拼接。
+    selected = [anchor_idx]
+    for d, i in sorted(wide):
+        row = lines[i]
+        # 邻段的行内式也可能进 80px 窗口。合并的行须触及标签纵向范围，
+        # 且水平交集至少覆盖较窄行的一半，避免误收仅边缘相交的散文公式。
+        overlap = min(anchor.right, row.right) - max(anchor.left, row.left)
+        if (d > half_height + row.half_height or overlap <= 0
+                or overlap < 0.5 * min(anchor.width, row.width)):
+            continue
+        if any(abs(row.y - lines[j].y) <= max(row.half_height, lines[j].half_height)
+               for j in selected):
+            continue
+        selected.append(i)
+    owned = [lines[i].latex for i in sorted(selected)]
+    # 🔴 同一条**逐字重复**的行不并第二次（Arnold 经典力学 ch9 实测，
+    # 2026-10-03）：OCR 把同一行公式重复输出（raw-latex 双检），并窗把重复
+    # 行也拼进账身 → 书侧串长一倍 → r_self 系统性偏低 → 明明配对了自己
+    # 的条目反被读成「配错号」。归一化相同即视为同一行。
+    # 🔴 曾试过把这条去重放宽到「近似重复」（归一化 r ≥ 0.80 视作同一次读取）
+    # 并把窗口内的每一行**额外单列成候选**（Koopman p61/p447 实测思路）：
+    # 51 书普查里它确实静音了 Koopman 的几条假阳，但**同时吞掉了真缺陷**——
+    # Lee ch9 (9.25) 一整格从印面账里消失（该号在账里查无载体 → 判据按
+    # 「无证据不判」放行），而那一格正是交付把 (9.26) 的式子贴在 (9.25) 上的
+    # 实证。账身归属一旦被动过，判据的证据基础就不再是可复核的书侧真值，故
+    # **保持逐字去重 + 整块并入**，错配噪声改由 `pairing_problems` 侧的
+    # 「包含度闸」处理（见 `_containment`）。
+    joined: List[str] = []
+    seen_lines: Set[str] = set()
+    for lx in owned:
+        key = norm_math(lx)
+        if key and key in seen_lines:
+            continue
+        seen_lines.add(key)
+        joined.append(lx)
+    return ' '.join(joined)
+
+
 def printed_tag_bodies(extract_dir: str, ch, start, end,
                        ncomp: Optional[int] = None,
                        lead: Optional[str] = None
@@ -232,24 +306,21 @@ def printed_tag_bodies(extract_dir: str, ch, start, end,
             data = PageJson.load(fp).data
         except Exception:
             continue
-        # 该页展示式：(中心 y, latex)；`line_ws` 与之同序，存该行的**水平宽度**
-        # （源图 DPI 像素，只用于相对比较，见 `_display_at` 兜底）
-        lines: List[Tuple[float, str]] = []
-        line_ws: List[float] = []
+        lines: List[_FormulaLine] = []
         for fb in (data.get('formulas') or []):
             lx = formula_latex_text(fb)
             if not lx:
                 continue
             bb = (fb.get('bbox') if isinstance(fb, dict) else None) or [0, 0, 0, 0]
             try:
-                cy = (float(bb[1]) + float(bb[3])) / 2.0
+                top, bottom = float(bb[1]), float(bb[3])
             except Exception:
                 continue
-            lines.append((cy, lx))
             try:
-                line_ws.append(abs(float(bb[2]) - float(bb[0])))
+                left, right = sorted((float(bb[0]), float(bb[2])))
             except Exception:
-                line_ws.append(0.0)
+                left = right = 0.0
+            lines.append(_FormulaLine((top + bottom) / 2, lx, abs(bottom - top) / 2, left, right))
         if not lines:
             continue
 
@@ -274,7 +345,7 @@ def printed_tag_bodies(extract_dir: str, ch, start, end,
         # p109 的 (2.6.4)/(2.6.5) 两行 array 因此得到两个**逐字相同**的账身，账本
         # 对自己没有判别力，任何「配错号」结论都站不住（普查里 Leinster 的
         # ch5 (5.17) 亦是同一形态）。
-        label_ys: List[Tuple[float, str]] = []
+        label_ys: List[Tuple[float, str, float]] = []
         for b in (data.get('text') or []):
             txt = ((b.get('text') if isinstance(b, dict) else '') or '').strip()
             if not txt or len(txt) > 40:
@@ -285,68 +356,24 @@ def printed_tag_bodies(extract_dir: str, ch, start, end,
             poly = (b.get('poly') if isinstance(b, dict) else None) or []
             if len(poly) < 8:
                 continue
-            label_ys.append(((float(poly[1]) + float(poly[7])) / 2.0, m.group(1)))
+            try:
+                top, bottom = float(poly[1]), float(poly[7])
+            except (TypeError, ValueError):
+                continue
+            label_ys.append(((top + bottom) / 2, m.group(1), abs(bottom - top) / 2))
 
-        def _display_at(y: float) -> str:
-            """挂在标签窗口内的展示式：只收归本号（最近标签）所有的行，逐字重复行并一次。"""
-            cands = [(abs(cy - y), i) for i, (cy, _l) in enumerate(lines)
-                     if abs(cy - y) <= _LABEL_MATCH_DX]
-            if not cands:
-                return ''
-            # 只收**归本号所有**的行：某行若离另一枚标签更近，那是别人的式子。
-            owned = []
-            for i, (cy, _l) in enumerate(lines):
-                if abs(cy - y) > _LABEL_MATCH_DX:
-                    continue
-                owner = min(label_ys, key=lambda ly: abs(ly[0] - cy))
-                if abs(owner[0] - cy) <= abs(y - cy):
-                    continue
-                owned.append(lines[i][1])
-            if not owned:
-                # 🔴 兜底取「最近的一条行」时，先把**碎片行**让开（Katok p669 (20.5.7)
-                # 实测，2026-10-03）：右缘号与式子之间常夹着 OCR 拆出的短碎片
-                # （`i = u , s`、`\dot { \epsilon }` 这类紧跟其后的散文行内式），
-                # 逐字最近的就是碎片 → 账身只有几个字符 → 该号在书侧**没有像样载体**，
-                # 配错号读不出来。两级筛选（都是「相对窗口内其他行」的比值，不动绝对
-                # 阈值，故对窄栏/宽栏的书都同口径）：① 归一化后仍有内容（≥8 字符）；
-                # ② 水平宽度 ≥ 窗口最宽行的 50%（展示式必然比行内碎片宽）。两级筛完
-                # 仍空才退回旧行为（取最近一条）。
-                subst = [(d, i) for d, i in cands
-                         if len(norm_math(lines[i][1])) >= 8] or cands
-                widest = max(line_ws[i] for _d, i in subst)
-                wide = [(d, i) for d, i in subst if line_ws[i] >= 0.5 * widest]
-                _d, anchor = min(wide or subst)
-                owned = [lines[anchor][1]]
-            # 🔴 同一条**逐字重复**的行不并第二次（Arnold 经典力学 ch9 实测，
-            # 2026-10-03）：OCR 把同一行公式重复输出（raw-latex 双检），并窗把重复
-            # 行也拼进账身 → 书侧串长一倍 → r_self 系统性偏低 → 明明配对了自己
-            # 的条目反被读成「配错号」。归一化相同即视为同一行。
-            # 🔴 曾试过把这条去重放宽到「近似重复」（归一化 r ≥ 0.80 视作同一次读取）
-            # 并把窗口内的每一行**额外单列成候选**（Koopman p61/p447 实测思路）：
-            # 51 书普查里它确实静音了 Koopman 的几条假阳，但**同时吞掉了真缺陷**——
-            # Lee ch9 (9.25) 一整格从印面账里消失（该号在账里查无载体 → 判据按
-            # 「无证据不判」放行），而那一格正是交付把 (9.26) 的式子贴在 (9.25) 上的
-            # 实证。账身归属一旦被动过，判据的证据基础就不再是可复核的书侧真值，故
-            # **保持逐字去重 + 整块并入**，错配噪声改由 `pairing_problems` 侧的
-            # 「包含度闸」处理（见 `_containment`）。
-            joined: List[str] = []
-            seen_lines: Set[str] = set()
-            for lx in owned:
-                key = norm_math(lx)
-                if key and key in seen_lines:
-                    continue
-                seen_lines.add(key)
-                joined.append(lx)
-            return ' '.join(joined)
-
-        # ① 独立标签块
-        for y, num_raw in label_ys:
-            body = _display_at(y)
+        # ① 独立标签块。按索引提前决定归属，等距时取 OCR 顺序在前的标签。
+        # 最近距离总是小于或等于当前距离，不能用这个条件排除当前标签。
+        owners = [min((abs(row.y - label[0]), j) for j, label in enumerate(label_ys))[1]
+                  for row in lines] if label_ys else []
+        for index, (_y, num_raw, _h) in enumerate(label_ys):
+            body = _display_at(index, label_ys, lines, owners)
             if body:
                 _record(num_raw, body)
 
         # ②③ 标签并进 latex
-        for cy, lx in lines:
+        for row in lines:
+            lx = row.latex
             mt = tail_re.search(lx)
             if mt and _tail_pre_guard(lx[:mt.start()]):
                 _record(mt.group(1), lx[:mt.start()] + ' ' + lx[mt.end():])
@@ -374,7 +401,7 @@ def printed_tag_bodies(extract_dir: str, ch, start, end,
             if not mg:
                 continue
             gy = (float(poly[1]) + float(poly[7])) / 2.0
-            near = [lx for cy, lx in lines if abs(cy - gy) <= _GLUED_TEXT_LABEL_DY]
+            near = [row.latex for row in lines if abs(row.y - gy) <= _GLUED_TEXT_LABEL_DY]
             if not near:
                 continue
             seen_glued: Set[str] = set()
@@ -521,7 +548,8 @@ def pairing_problems(extract_dir: str, ch, start, end, md_file: str,
                      hi: float = 0.80,
                      min_body: int = 12,
                      printed: Optional[Dict[str, List[str]]] = None,
-                     ledger_coherence_val: Optional[float] = None
+                     ledger_coherence_val: Optional[float] = None, *,
+                     summary_by_file: Optional[Dict[str, List[Tuple[str, str]]]] = None
                      ) -> List[dict]:
     r"""总结里「正文与编号配错」的行（非阻断 WARN 族 `q_tag_mismatch`）。
 
@@ -546,6 +574,8 @@ def pairing_problems(extract_dir: str, ch, start, end, md_file: str,
     进账也不判**——判据的两个前提在那种页面上会被同时颠倒（见 `_CONNECTOR_NAMES`）。
 
     `ignore`（Q 层已合并的全局 + 章级 `ignore_ch{N}.json` 键）里的号一律跳过。
+    分节普查可传入同一语种按阅读顺序提取的 `summary_by_file`。归属比较使用
+    整章各编号首次出现的正文，返回的候选仍只来自当前 `md_file`。
     返回行与 Q 层其他族同形：`number / status / summary_latex / source_text`。
     """
     if ncomp == 1:
@@ -572,7 +602,9 @@ def pairing_problems(extract_dir: str, ch, start, end, md_file: str,
         nn = SourceFormulaIndex.norm(str(k).split('#')[-1])
         if nn:
             ign.add(nn)
-    summary = summary_tag_bodies(md_file)
+    if summary_by_file is None:
+        summary_by_file = {md_file: summary_tag_bodies(md_file)}
+    summary = summary_by_file[md_file]
     # 🔴 章级「书侧账本判别力」闸：整章账本自洽率过低时，任何「配错号」结论
     # 都无据（低质量 OCR 让多数号自己配不上自己，共享骨架的异号却拿高分）。
     # 与 `len(printed) < 3` 的「账太薄不判」是同一哲学的推广：账本有但不可用。
@@ -585,8 +617,9 @@ def pairing_problems(extract_dir: str, ch, start, end, md_file: str,
             and ledger_coherence_val < LEDGER_COHERENCE_MIN):
         return []
     carrier: Dict[str, str] = {}          # 号 -> 总结贴在它那一格上的正文（首现）
-    for n_, b_ in summary:
-        carrier.setdefault(n_, b_)
+    for section in summary_by_file.values():
+        for n_, b_ in section:
+            carrier.setdefault(n_, b_)
     rows: List[dict] = []
     seen: Set[str] = set()
     for n, body in summary:

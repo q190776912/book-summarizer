@@ -731,18 +731,40 @@ def _stranded_item(prev_blocks, next_blocks):
 
 
 def _dup_heading(headings):
-    """Return set of heading lines that repeat an earlier title."""
-    seen = {}
+    """Compare like-numbered siblings. Preserve signs, hierarchy and ordinals."""
+    seen = set()
+    parents = []
     out = set()
     for h in headings:
-        key = h.norm_title
-        if not key:
-            continue
+        while parents and parents[-1].level >= h.level:
+            parents.pop()
+        key = (parents[-1].line if parents else 0, h.level, norm_text(h.title).casefold())
+        parents.append(h)
         if key in seen:
             out.add(h.line)
-        else:
-            seen[key] = h.line
+        seen.add(key)
     return out
+
+
+_TABLE_TITLE = re.compile(r'^(?:\d+(?:[.-]\d+)*\s*(?:表|Table)|'
+                          r'(?:表|Table)\s*\d+(?:[.-]\d+)*)(?:$|[ :：.(（])', re.I)
+_TABLE_BODY = re.compile(r'^\s*\|.*\||<img\b|<table\b|!\[|\\begin\{(?:array|tabular|[bpv]?matrix)\}', re.I)
+
+
+_HEADING_PROSE = re.compile(
+    r"(?:^|[.（(]\s*)(?:let\b.+\bbe\b|hence\b.+\b(?:is|are)\b|"
+    r"suppose\b|this (?:will|gives)\b)|"
+    r"\b(?:having the following|is \w+ \w+ed by)\b|[。！？](?:这将|设|令|假设)|"
+    r"\s(?:and|that|the|will|from|with|of|for|by|is|are)$", re.I)
+
+
+def _prose_heading(title):
+    # Length alone would flag many valid bilingual titles. Ignore math,
+    # inline code and explicitly labelled item captions.
+    title = re.sub(r'^(?:[A-Z]|\d+)(?:[.-]\d+)*[.、]?\s+', '', title)
+    if len(title) < 22 or re.match(r'^(?:' + ITEM_LABELS + r')\b', title, re.I):
+        return False
+    return bool(_HEADING_PROSE.search(re.sub(r'\$[^$]*\$|`[^`]*`', 'x', title)))
 
 
 def scan_text(lines, page_ctx=None):
@@ -761,11 +783,27 @@ def scan_text(lines, page_ctx=None):
         prev_blocks = content_blocks(lines, prev_lo, h.line - 1)
         next_blocks = content_blocks(lines, h.line, next_hi)
         earlier_blocks = [b for b in all_blocks if b.start < prev_lo] if idx else []
-        if not next_blocks:
+        # A later unrelated summary table cannot stand in for a numbered
+        # operation table. A long explanation first merits review, not failure.
+        table_missing = (_TABLE_TITLE.match(h.title) and not any(
+            _TABLE_BODY.search(s.lstrip('> ')) for s in lines[h.line:min(next_hi, h.line + 12)]))
+        prose_title = _prose_heading(h.title)
+        if not next_blocks and not table_missing and not prose_title:
             continue
         kinds = []
         details = []
         severity = 'medium'
+        if prose_title:
+            kinds.append('prose_heading')
+            details.append('标题可能含正文或残句，请核对印刷标题、条目和下一段的归属')
+        if table_missing:
+            kinds.append('table_without_body')
+            details.append('表题下未见表格或图片，请核对原页及相邻标题下的合排表格')
+            severity = 'high'
+        if not next_blocks:
+            findings.append(dict(section=h.title, line=h.line, kinds=kinds,
+                                 severity=severity, detail='; '.join(details)))
+            continue
 
         if h.line in dup_head:
             kinds.append('dup_heading')
@@ -1153,7 +1191,7 @@ def _discover_groups_fallback(book_dir, ch):
     for pattern, lang in (
             ('Chapter%d_*.md' % ch, 'en'),
             ('第%d章_*.md' % ch, 'cn')):
-        files = glob.glob(os.path.join(book_dir, pattern))
+        files = glob.glob(os.path.join(glob.escape(book_dir), pattern))
         if not files:
             continue
 
@@ -1185,7 +1223,67 @@ def discover_chapter_groups(book_dir, ch):
     return _discover_groups_fallback(book_dir, ch)
 
 
-def scan_chapter_files(files, page_ctx=None):
+def _edge_lines(lines, tail):
+    """Bound work to the edge of the chapter and retain real line numbers."""
+    chunks = []
+    size = 0
+    indices = reversed(range(len(lines))) if tail else range(len(lines))
+    for j in indices:
+        s = lines[j].strip()
+        if not s or s.startswith(('#', '<', '![')):
+            continue
+        piece = norm_alnum(re.sub(r'<[^>]{1,400}>', '', s))
+        if not piece:
+            continue
+        piece = piece[-2100:] if tail else piece[:2100]
+        chunks.append((piece, j + 1))
+        size += len(piece)
+        if size >= 2100:
+            break
+    if tail:
+        chunks.reverse()
+    chars = ''.join(s for s, _ in chunks)
+    rows = [n for s, n in chunks for _ in s]
+    sl = slice(-2100, None) if tail else slice(2100)
+    return chars[sl], rows[sl]
+
+
+def _cross_chapter(lines, next_files):
+    """A shared passage or illustration warrants review, never blind deduplication."""
+    other, origins = _read_group_lines(next_files)
+    a, an = _edge_lines(lines, True)
+    b, bn = _edge_lines(other, False)
+    hits = []
+
+    def record(j, k, kind, detail):
+        file, line = origins[k-1]
+        hits.append(dict(section='相邻章', line=j, kinds=[kind], severity='medium',
+                         detail=f'{detail}，对照 {os.path.basename(file)} L{line}'))
+
+    seeds = {b[p:p+21] for p in range(0, len(b)-20, 7)}
+    if seeds and any(a[p:p+21] in seeds for p in range(len(a)-20)):
+        x, y, size = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match()
+        if size >= 45:
+            record(an[x], bn[y], 'cross_chapter_text', f'相邻章首尾连续重合 {size} 个归一化字符')
+    image = re.compile(r'''<img\b[^>]*?\bsrc=["']([^"']+)["']''', re.I)
+    srcs = {m[1]: j for j, s in enumerate(lines, 1) for m in image.finditer(s)}
+    if srcs:
+        for k, s in enumerate(other, 1):
+            for m in image.finditer(s):
+                if m[1] in srcs:
+                    record(srcs.pop(m[1]), k, 'cross_chapter_image', f'两章复用 {m[1]}')
+    return hits
+
+
+def _next_files(book_dir, ch, lang):
+    if str(ch).isdigit() and lang:
+        for other, paths in discover_chapter_groups(book_dir, int(ch) + 1):
+            if other == lang:
+                return paths
+    return []
+
+
+def scan_chapter_files(files, page_ctx=None, *, next_files=None):
     """Scan one language's chapter files; map findings back to real files.
 
     Returns ``(findings, stats)``.  `files` may be a single merged delivery
@@ -1193,6 +1291,8 @@ def scan_chapter_files(files, page_ctx=None):
     """
     lines, origins = _read_group_lines(files)
     findings = scan_text(lines, page_ctx)
+    if next_files:
+        findings.extend(_cross_chapter(lines, next_files))
     out = []
     for f in findings:
         rec = dict(f)
@@ -1260,7 +1360,9 @@ def scan_verify_target(md_file, ext_dir, ch, start=None, end=None):
             page_ctx = None
     elif ext_dir:
         page_ctx = chapter_page_ctx(ext_dir, ch)
-    return scan_chapter_files(files, page_ctx)
+    from verify.script.verify_chapter import _group_lang
+    return scan_chapter_files(files, page_ctx,
+                              next_files=_next_files(book_dir, ch, _group_lang(files)))
 
 
 def scan_chapter(book_dir, ext_dir, ch, lang=None):
@@ -1270,7 +1372,8 @@ def scan_chapter(book_dir, ext_dir, ch, lang=None):
     for glang, files in discover_chapter_groups(book_dir, ch):
         if lang and glang != lang:
             continue
-        findings, stats = scan_chapter_files(files, page_ctx)
+        findings, stats = scan_chapter_files(files, page_ctx,
+                                             next_files=_next_files(book_dir, ch, glang))
         out.append({
             'chapter': ch,
             'lang': glang,

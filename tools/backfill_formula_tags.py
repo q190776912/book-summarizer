@@ -771,7 +771,7 @@ def resolve(tree, args, unit_keys, pm, want_type=None):
         try:
             rx = re.compile(args.needle)
         except re.error as e:
-            raise Refuse("--needle 不是合法正则：%s" % e)
+            raise Refuse("--needle 不是合法正则：%s" % e) from e
         sel = [b for b in blocks if rx.search(str(b.get("formula")))]
         if len(sel) != 1:
             raise Refuse("--needle %r 命中 %d 个公式块（须唯一）；"

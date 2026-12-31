@@ -47,8 +47,9 @@ import re
 import sys
 import time
 import argparse
-from lib.delivery_names import edition, merged_key, section_number
+from lib.delivery_names import edition, merged_key, section_number, section_sort
 from lib.extraction_state import write_text
+from verify.format_verify.script.check_mathjax import display_context
 
 DEFAULT_THRESHOLD = 60000
 
@@ -89,7 +90,7 @@ def chapter_num_from_filename(fn):
     """合并章文件的章号与语种。"""
     lang, name = edition(fn)
     m = re.match(r"^(?:第(\d+)章|Chapter(\d+))", name)
-    if not m or section_number(fn):
+    if not m or not merged_key(fn):
         return None, None
     return int(m[1] or m[2]), "zh" if lang == "cn" else lang
 
@@ -143,19 +144,19 @@ def sanitize_name(name, maxlen=60):
 def _plan_split(path, threshold, num, lang, force=False):
     """计算内容及有序文件名，规划阶段不写入。"""
     # 与按节重拼的校验视图一致，保留单独 CR 供公式检查定位。
-    with open(path, encoding='utf-8', newline='') as f:
+    with open(path, encoding='utf-8-sig', newline='') as f:
         text = f.read().replace('\r\n', '\n')
     if not force and len(text) <= threshold:
         return len(text), {}
 
     lines = text.split('\n')
+    hidden, opening = display_context(lines)
+    if opening is not None:
+        raise ValueError(f"{path} 第 {opening + 1} 行展示公式未闭合，拒绝拆分")
 
     # 定位章标题（H1），每个节文件都带上它，保证各自独立可渲染。
-    title = None
-    for l in lines:
-        if H1_RE.match(l):
-            title = l
-            break
+    title_row = next((i for i, line in enumerate(lines) if i not in hidden and H1_RE.match(line)), None)
+    title = lines[title_row] if title_row is not None else None
 
     buckets = {}          # (key, sname) -> 该节正文行（含自身节标题行）
     order = []            # 节首次出现顺序
@@ -164,8 +165,9 @@ def _plan_split(path, threshold, num, lang, force=False):
     first_key = None
     named_ctr = 0         # 无编号具名节的序数计数器（1..k）
 
-    for l in lines:
-        m = SPLIT_RE.match(l)
+    for i, l in enumerate(lines):
+        key = None
+        m = SPLIT_RE.match(l) if i not in hidden else None
         if m:
             sec = m.group(2)                     # `§N` 章内节标题（节内从 1 起号，无需核对章号）
             if sec is not None:
@@ -178,33 +180,22 @@ def _plan_split(path, threshold, num, lang, force=False):
                 key = None                       # N.M 式但首数字≠章号：属于其它章的标题，跳过
             if key is not None:
                 sname = sanitize_name(l[m.end():].strip())
-                fk = (key, sname)
-                if fk not in buckets:
-                    buckets[fk] = [l]
-                    order.append(fk)
-                    if first_key is None:
-                        first_key = fk
-                else:
-                    buckets[fk].append(l)   # 错序重复编号：追加到同一节
-                current = fk
-                continue
-        nm = NAMED_SEC_RE.match(l)
-        if nm:
+        elif i not in hidden and (nm := NAMED_SEC_RE.match(l)):
             named_ctr += 1
             key = str(named_ctr)
             sname = sanitize_name(nm.group(1))
-            fk = (key, sname)
-            if fk not in buckets:
-                buckets[fk] = [l]
-                order.append(fk)
-                if first_key is None:
-                    first_key = fk
-            else:
-                buckets[fk].append(l)
-            current = fk
+        if key is not None:
+            # verify 按节号排序重拼，倒序或复用节号会移动原文。
+            if current and section_sort(key) <= section_sort(current[0]):
+                raise ValueError(f"{path} 第 {i + 1} 行节号重复或逆序：{current[0]} → {key}")
+            current = (key, sname)
+            buckets[current] = [l]
+            order.append(current)
+            if first_key is None:
+                first_key = current
             continue
         if current is None:
-            if title is not None and l == title:
+            if i == title_row:
                 continue             # 标题行稍后逐文件补回，这里跳过
             intro.append(l)
         else:
@@ -436,7 +427,7 @@ def main():
         m2, k2 = reconcile_merged_files(book_dir, dry_run=args.dry_run)
         sys.exit(1 if (k1 + k2) else 0)
 
-    merged, sections = {}, set()
+    merged, sections = {}, {}
     for fn in os.listdir(book_dir):
         if not fn.endswith('.md'):
             continue
@@ -446,7 +437,8 @@ def main():
             continue
         match = section_file_key(fn)
         if match:
-            sections.add(match[1])
+            lang, num, key = match
+            sections.setdefault(num, {}).setdefault(lang, []).append(key)
 
     jobs = []
     for num, editions in sorted(merged.items()):
@@ -455,13 +447,24 @@ def main():
             continue
         if len({lang for lang, _ in editions}) != len(editions):
             raise SystemExit(f"第 {num} 章同一语言存在多个合并稿，请先 --reconcile")
+        layouts = {lang: tuple(sorted(keys, key=section_sort))
+                   for lang, keys in sections.get(num, {}).items()}
         for lang, filename in editions:
-            size, content = _plan_split(filename, args.threshold, num, lang, force=True)
+            try:
+                size, content = _plan_split(filename, args.threshold, num, lang, force=True)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             if not content:
                 raise SystemExit(f"无法识别节标题，无法拆分 {filename}，原文件已保留。")
             if len({os.path.normcase(n) for n in content}) != len(content):
                 raise SystemExit(f"{filename} 节文件名冲突，原文件已保留。")
+            planned = tuple(map(section_number, content))
+            if set(layouts.get(lang, ())) - set(planned):
+                raise SystemExit(f"{filename} 存在本轮未覆盖的旧节号，请先核对节文件。")
+            layouts[lang] = planned
             jobs.append((filename, num, lang, size, content))
+        if len(set(layouts.values())) > 1:
+            raise SystemExit(f"第 {num} 章各语言节号不一致，未写入：{layouts}")
 
     for job in jobs:
         _write_split(*job, dry_run=args.dry_run)

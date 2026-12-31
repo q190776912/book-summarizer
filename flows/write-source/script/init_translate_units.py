@@ -90,12 +90,15 @@ def init_chapter(ext, ch_key, force=False, scaffold=False):
         return None
 
     # 🔴 翻译硬闸：源单元必须全部 DONE + 单元级质量校验通过
-    ok_g, gdet = _gate.gate_chapter(ext, ch_key)
+    review = []
+    ok_g, gdet = _gate.gate_chapter(ext, ch_key, review=review)
     if not ok_g:
         raise SystemExit("[init_translate_units] 🔴 %s 源单元未过门控，拒绝初始化翻译清单：\n"
                          "%s\n须先把源单元按 writing-rules 改好（DONE + 质量校验通过）。"
                          % (chapter_label(ch_key), gdet))
 
+    for line in review:
+        print(f"[init_translate_units] {chapter_label(ch_key)} [复核] {line}", file=sys.stderr)
     paths = [_init_target(ext, ch_key, src_dir, src_manifest, lang, force, scaffold)
              for lang in languages]
     return paths[0]

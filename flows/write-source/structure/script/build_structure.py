@@ -409,6 +409,47 @@ def _numbered_heading_y(ext, key, page, page_dir=None):
     return _band_split_y(hits, _blks)
 
 
+def _section_y(ext, key, name, page, page_dir=None):
+    """排序与正文分派共用节头位置，避免把无编号标题的首个大写字母当成序号。"""
+    y = _numbered_heading_y(ext, key, page, page_dir=page_dir)
+    if y is not None:
+        return y
+    title = (name or "").strip()
+    if not key.startswith("U"):
+        title = re.sub(r"^" + re.escape(key) + r"[.．]?\s+", "", title)
+    if re.fullmatch(r"\d+(?:-\d+)+", key) and title:
+        # 独立的“5-7”也可能是题号或算式，只接受带全题的印刷头。
+        pos = _find_title_pos(ext, key + ". " + title, page, page, page_dir=page_dir)
+        if pos:
+            return pos[1]
+    pos = _find_title_pos(ext, title, page, page, page_dir=page_dir)
+    return pos[1] if pos else None
+
+
+def _title_spelling(text):
+    # 仅忽略空白和连字符节号后的句点，保留正文里的标点、大小写和数学符号。
+    return re.sub(r"^(\d+(?:-\d+)+)\.(?=[^\d])", r"\1", re.sub(r"\s+", "", text))
+
+
+def _folded_title(blocks, j, first, title):
+    """第二行须紧接首行且横向相交，不能拿另一栏或远处的词凑成标题。"""
+    if len(first) < 6 or not title.startswith(first) or j + 1 >= len(blocks):
+        return False
+    nxt = blocks[j + 1]
+    if not isinstance(nxt, dict) or nxt.get("mm_unavailable"):
+        return False
+    if first + _title_spelling(blk_text(nxt)) != title:
+        return False
+    a, b = (scan_skeleton.PageJson.flat_poly(t.get("poly")) for t in (blocks[j], nxt))
+    if len(a) != 8 or len(b) != 8:
+        return False
+    x_overlap = min(max(a[::2]), max(b[::2])) - max(min(a[::2]), min(b[::2]))
+    y1, y2 = min(a[1::2]), min(b[1::2])
+    h1, h2 = max(a[1::2]) - y1, max(b[1::2]) - y2
+    return (x_overlap > 0 and min(h1, h2) > 0 and max(h1, h2) <= 2 * min(h1, h2)
+            and 0.5 * h1 < y2 - y1 <= 2.5 * h1)
+
+
 def _find_title_pos(ext, title, start, end, page_dir=None):
     """无序号标小节：在章节 OCR 区间 [start, end] 内查找标题块，返回 ``(page, y)``。
 
@@ -438,7 +479,8 @@ def _find_title_pos(ext, title, start, end, page_dir=None):
         anchor_re = re.compile(r'^' + m0.group(1) + r'[.:．]?\s*' + re.escape(m0.group(2)))
     else:
         anchor_re = re.compile(r'^' + re.escape(t_raw))
-    # --- Pass 1a: anchored, case-sensitive (page, min-y) ---
+    # 同一页的完整页眉、粘连标题、折行正文标题要一起裁决。
+    compact = _title_spelling(t_raw)
     _dir = page_dir or ext
     for p in range(start, end + 1):
         fp = os.path.join(_dir, "page_%03d.json" % p)
@@ -450,11 +492,13 @@ def _find_title_pos(ext, title, start, end, page_dir=None):
             continue
         _blks = d.get("text", []) or []
         hits = []
-        for b in _blks:
-            if not isinstance(b, dict):
+        for j, b in enumerate(_blks):
+            if not isinstance(b, dict) or b.get("mm_unavailable"):
                 continue
             s = blk_text(b).strip()
-            if s and anchor_re.match(s):
+            line = _title_spelling(s)
+            if s and (anchor_re.match(s) or (len(compact) >= 6 and line == compact)
+                      or _folded_title(_blks, j, line, compact)):
                 xy = scan_skeleton.block_xy(b.get("poly") or [])
                 hits.append((xy[0], xy[1], s))
         y = _band_split_y(hits, _blks)   # 页眉带复本让位（见 _band_split_y）
@@ -472,7 +516,7 @@ def _find_title_pos(ext, title, start, end, page_dir=None):
         _blks = d.get("text", []) or []
         hits = []
         for b in _blks:
-            if not isinstance(b, dict):
+            if not isinstance(b, dict) or b.get("mm_unavailable"):
                 continue
             s_raw = blk_text(b).strip()
             if t_raw in s_raw:
@@ -480,7 +524,7 @@ def _find_title_pos(ext, title, start, end, page_dir=None):
         y = _band_split_y(hits, _blks)
         if y is not None:
             return (p, y)
-    # --- Pass 2: legacy case-insensitive (y=0) ---
+    # 大小写回退也保留实际坐标。
     for p in range(start, end + 1):
         fp = os.path.join(_dir, "page_%03d.json" % p)
         if not os.path.exists(fp):
@@ -489,15 +533,21 @@ def _find_title_pos(ext, title, start, end, page_dir=None):
             d = json.load(open(fp, encoding="utf-8"))
         except Exception:
             continue
-        for b in d.get("text", []):
-            if not isinstance(b, dict):
+        blocks = d.get("text", []) or []
+        hits = []
+        for b in blocks:
+            if not isinstance(b, dict) or b.get("mm_unavailable"):
                 continue
             s = blk_text(b).strip().lower()
             if not s:
                 continue
+            x, y = scan_skeleton.block_xy(b.get("poly") or [])
             head = s.split(". ")[0].strip()
             if t_norm == head or t_norm in s:
-                return (p, 0)
+                hits.append((x, y, s))
+        y = _band_split_y(hits, blocks)
+        if y is not None:
+            return p, y
     return None
 
 
@@ -640,6 +690,13 @@ def _item_pos(ext, it, page_dir=None):
         _v = _mglue.group(1) + " " + _mglue.group(2)
         if _v not in key_variants:
             key_variants.append(_v)
+    # “习题 3.3”常被读成“习题3.3”。比对整行，排除正文回指及 3.30。
+    exercise = None
+    if _typ in ("exercise", "problem") and re.fullmatch(r"\d+(?:[.-]\d+)*", key):
+        title = re.sub(r"\s+", "", snip).rstrip(".。:：")
+        if re.fullmatch(r"(?:习题|练习题?|问题|exercises?|problems?)" + re.escape(key), title, re.I):
+            exercise = re.compile(re.escape(title) + r"[.。:：]?", re.I)
+    exercise_hits = []
     ys_head, ys_head_bare, ys_head_confirm, ys_contain = [], [], [], []
     for b in d.get("text", []):
         if not isinstance(b, dict):
@@ -652,6 +709,9 @@ def _item_pos(ext, it, page_dir=None):
         sl = re.sub(r"\s+", " ", re.sub(r"^[Il|]{1,2}\s+", "", s).lower())
         poly = b.get("poly") or []
         y = poly[1] if len(poly) >= 8 else 0
+        if (exercise and not b.get("mm_unavailable")
+                and exercise.fullmatch(re.sub(r"\s+", "", s))):
+            exercise_hits.append((*scan_skeleton.block_xy(poly), s))
         # 边界感知：序标后必须跟非数字（空格/字母/标点），避免 "1.2.1" 误命中
         # "1.2.10" 等同前缀序标块（ch6 含 1.6-1…1.6-14）。
         _hit_bare = False
@@ -686,6 +746,10 @@ def _item_pos(ext, it, page_dir=None):
             _probe_ns = probe.replace(" ", "")
             if len(_probe_ns) >= 8 and _probe_ns[:24] in sl.replace(" ", ""):
                 ys_contain.append(y)
+    if exercise_hits:
+        y = _band_split_y(exercise_hits, d["text"])
+        if y is not None:
+            return p, y
     if ys_head_confirm:
         return (p, min(ys_head_confirm))
     if ys_head_bare:
@@ -711,7 +775,8 @@ def _item_pos(ext, it, page_dir=None):
             sl = re.sub(r"\s+", " ", re.sub(r"^[Il|]{1,2}\s+", "", s).lower())
             for _pat, _alias in _nf_specs:
                 _mm = _pat.match(sl)
-                if _mm and SequenceMatcher(None, _mm.group(1), _alias).ratio() >= 0.75:
+                if _mm and ((len(_alias) >= 4 and _mm.group(1).startswith(_alias))
+                            or SequenceMatcher(None, _mm.group(1), _alias).ratio() >= 0.75):
                     poly = b.get("poly") or []
                     ys_nf.append(poly[1] if len(poly) >= 8 else 0)
                     break
@@ -769,7 +834,7 @@ def _chapter_local_sections_from_markdown(ext, ch):
         # 无编号附录：裸名 附录.md / Appendix.md（或带标题 附录_*.md）
         pats = ("附录.md", "附录_*.md", "Appendix.md", "appendix_*.md")
     for pat in pats:
-        cands.extend(glob.glob(os.path.join(book_dir, pat)))
+        cands.extend(glob.glob(os.path.join(glob.escape(book_dir), pat)))
     out = []
     if not cands:
         return out
@@ -921,19 +986,19 @@ def _real_subsections_from_markdown(ext, ch):
     book_dir = os.path.dirname(ext.rstrip("/")) or ext
     cands = []
     for pat in (f"Chapter{ch}_*.md", f"chapter{ch}_*.md"):
-        cands.extend(glob.glob(os.path.join(book_dir, pat)))
+        cands.extend(glob.glob(os.path.join(glob.escape(book_dir), pat)))
     if is_numbered_chapter(ch):
-        cands.extend(glob.glob(os.path.join(book_dir, f"第{ch}章_*.md")))
+        cands.extend(glob.glob(os.path.join(glob.escape(book_dir), f"第{ch}章_*.md")))
     else:
         # 附录/补篇章小结 md 命名同 merge_units._final_md_name
         # （Appendix{X}_*.md / 附录X_*.md；无编号附录 → 裸名 附录.md）
         _ord = chapter_ordinal(ch)
         if _ord:
-            cands.extend(glob.glob(os.path.join(book_dir, f"Appendix{_ord}_*.md")))
-            cands.extend(glob.glob(os.path.join(book_dir, f"附录{_ord}_*.md")))
+            cands.extend(glob.glob(os.path.join(glob.escape(book_dir), f"Appendix{_ord}_*.md")))
+            cands.extend(glob.glob(os.path.join(glob.escape(book_dir), f"附录{_ord}_*.md")))
         else:
             for _b in ("附录.md", "附录_*.md", "Appendix.md", "appendix_*.md"):
-                cands.extend(glob.glob(os.path.join(book_dir, _b)))
+                cands.extend(glob.glob(os.path.join(glob.escape(book_dir), _b)))
     if not cands:
         return None
     nums = set()
@@ -3135,13 +3200,7 @@ def build_chapter(ext, ch, start, end, book, cm, manual=None):
             ckey = str(child.get("key") or "")
             y = None
             if child.get("type") == "section":
-                if not ckey.startswith("U"):
-                    y = _numbered_heading_y(ext, ckey, page, page_dir=page_dir)
-                if y is None:
-                    t = (child.get("name") or "").strip()
-                    t_no = re.sub(r'^[\dA-Z]+(?:\.[\dA-Z]+)*\s*', '', t).strip()
-                    pos = _find_title_pos(ext, t_no or t, page, page, page_dir=page_dir) if t else None
-                    y = pos[1] if pos else None
+                y = _section_y(ext, ckey, child.get("name"), page, page_dir=page_dir)
             else:
                 # 🔴 必须把 node `type` 一起传给 `_item_pos`（与
                 # attach_content._item_anchor 的调用约定同源）：`_typ` 分支会追加

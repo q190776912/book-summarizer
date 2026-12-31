@@ -207,7 +207,8 @@ def plan_rebuild(folder, manifest, drafts, keep_done, contract_exercises):
             u["merge"] = prior["merge"]
         if prior and keep_done and same_order:
             u["id"], u["file"] = prior["id"], prior["file"]
-            raw = re.sub(rb"(?<=unit: id=)\S+", lambda _: str(u["id"]).encode(), raw, count=1)
+            raw = re.sub(rb"(?<=unit: id=)\S+", lambda _, uid=u["id"]: str(uid).encode(),
+                         raw, count=1)
         if prior and prior["file"] in done:
             if prior.get("hash") == u["hash"]:
                 # 保留人工备注等扩展字段，拆稿生成的字段以当前结构为准。

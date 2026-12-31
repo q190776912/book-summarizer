@@ -31,7 +31,9 @@
 | O | subitem-continuity | subitem_continuity | 15 | 否 | — | [subitem_continuity](subitem_continuity/subitem_continuity.md) |
 | P | verbose-gates | verbose_gates | 16 | 否 | — | [verbose_gates](verbose_gates/verbose_gates.md) |
 | Q | formula-tag | formula_tag | 17 | 否 | — | [formula_tag](formula_tag/formula_tag.md) |
-| U | unit-order（合并后结构阅读顺序、单元与交付正文对账、公式回引） | unit_order | 18 | 否 | — | [unit_order](unit_order/unit_order.md) |
+| U | unit-order（合并后结构阅读顺序、单元衔接、交付正文对账、公式回引） | unit_order | 18 | 否 | — | [unit_order](unit_order/unit_order.md) |
+
+按节拆分的章节复用校验临时文件。复核时从本次运行的 `_extract/verify_detail/` 读取含章号和语种的明细，例如 `verify_merged_ch3_cn.json`。其中 `section_files` 按阅读顺序列出实际成稿。旧版的 `verify_merged_view_cn.json` 等文件可能只保留最后一次写入，不能代表全书。没有提示的章节不生成新明细。
 
 🔴 **2026-11-13 两条 fail-closed 补强**：
 - **U 层无证据不得静音**：`unit_order` 在契约/单元缺失、units manifest 为空、交付 md 读失败时原返回 `{}`，而 `report.py` 用 `if md_st:` 把覆盖率整段跳过 → 「没测」被显示成「没问题」，与本层 docstring「零覆盖绝不显示成通过」直接矛盾。现 U 层恒返回带 `unmeasured: True` 的显式账本（md 读失败按 B/P 层同口径 fail-closed 抛错），`report.py` 对无证据打印 `[BLOCKED]` 并计入 `problems` 与 FAIL 行 `u-layer-no-evidence`。全库 1487 个校验组实测原有覆盖率打印齐全，改动零冲击。判据测试 `verify/tests/test_heading_sep_and_unit_order_gate.py`。

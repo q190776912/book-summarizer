@@ -41,7 +41,7 @@ def load_font(size=18):
 def find_unmarked(pdf_path, extract_dir, formula_conf):
     """返回 [(pno, fidx, conf, latex, bbox)] 仍低置信且未 mm_* 标记的公式。"""
     out = []
-    for pf in sorted(glob.glob(os.path.join(extract_dir, "page_*.json"))):
+    for pf in sorted(glob.glob(os.path.join(glob.escape(extract_dir), "page_*.json"))):
         m = re.search(r"page_(\d+)\.json$", pf)
         if not m:
             continue

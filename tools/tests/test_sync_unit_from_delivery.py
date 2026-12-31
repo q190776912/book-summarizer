@@ -209,7 +209,7 @@ class SyncUnitFromDeliveryTest(unittest.TestCase):
 
     def test_span_out_of_bounds_refused(self):
         for spec in ("%s:5:3" % MD_NAME, "%s:1:9999" % MD_NAME, "%s:0:4" % MD_NAME):
-            rc, out = self._quiet(lambda: _run(
+            rc, out = self._quiet(lambda spec=spec: _run(
                 self.E, self.B, ["0001_item_定理1.md"], span=spec))
             self.assertEqual(rc, 1, spec)
             self.assertIn("越界", out)

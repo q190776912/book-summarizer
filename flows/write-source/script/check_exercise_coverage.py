@@ -157,7 +157,7 @@ def printed_heads(extract, ch, start, end, foreign=frozenset()):
 
 def md_heads(units_dir):
     found = set()
-    for fp in glob.glob(os.path.join(units_dir, '*.md')):
+    for fp in glob.glob(os.path.join(glob.escape(units_dir), '*.md')):
         try:
             with open(fp, encoding='utf-8') as f:
                 text = f.read()
@@ -239,7 +239,7 @@ def write_attestation(extract, ch, ex, page, evidence, units_dir='units'):
     if not (lo <= page <= hi):
         return 2, '页码 %d 不在 ch%d 扫描区间 [%d, %d] 内' % (page, ch, lo, hi)
     strict = {}
-    for j in glob.glob(os.path.join(bs, 'ch*.json')):
+    for j in glob.glob(os.path.join(glob.escape(bs), 'ch*.json')):
         m = re.search(r'ch(\d+)', os.path.basename(j))
         if not m:
             continue
@@ -323,7 +323,7 @@ def main():
         return code
 
     bs = os.path.join(a.extract, 'book_structure')
-    files = sorted(glob.glob(os.path.join(bs, 'ch*.json')),
+    files = sorted(glob.glob(os.path.join(glob.escape(bs), 'ch*.json')),
                    key=lambda x: int(re.search(r'ch(\d+)', os.path.basename(x)).group(1)))
     contracts = []
     for fp in files:

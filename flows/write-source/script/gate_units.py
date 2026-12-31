@@ -36,8 +36,7 @@
      · 章级兜底：契约全部图片（``chapter_images``）必须被本章单元**合起来**一个
        不漏地嵌入，且单元不得嵌契约外图片。
   ④ **真实 KaTeX 渲染（按章批量）**：把本章全部 item/desc/exercise 单元正文拼进
-     临时 md（``<extract>/_gate_render_tmp_<pid>/render_<章目录名>.md``，单进程临时
-     目录、本轮末尾一次性 ``shutil.rmtree`` 清理，带单元边界标记），跑
+     带单元边界的内存文本，经标准输入批量传给
      ``katex_render.run_render_check``（katex_validate.js 真渲染），错误按行号
      **映射回所属单元**——启发式抓不到的 `\begin` 不配对 / 未定义宏等在门控即拦，
      不再漏到步骤 8 verify。🔴 渲染工具链缺失（node / katex 未装）= 门控不通过
@@ -116,13 +115,11 @@
 ----
     通过：exit 0；未通过：exit 1 并打印未处理 / 缺失单元清单（逐章）。
 """
-import atexit
 import glob
 import io
 import json
 import os
 import re
-import shutil
 import sys
 import types
 from pathlib import Path
@@ -588,7 +585,7 @@ def _volume_page_loaders(ext):
         d = os.path.join(ext, n)
         if n.startswith("_") or not os.path.isdir(d):
             continue
-        if not glob.glob(os.path.join(d, "page_*.json")):
+        if not glob.glob(os.path.join(glob.escape(d), "page_*.json")):
             continue
         out.append(_page_block_loader(d, cache={}))
     return out
@@ -619,13 +616,13 @@ def _page_label_loader(ext, contract=None, ch_key=None):
 
 def _render_check_chapter(ext, out_dir, units):
     """按章批量真实 KaTeX 渲染：把内容单元和含公式的标题单元拼进一个
-    临时 md（每个单元前有 ``<!-- gate-render unit: <file> -->`` 边界标记），
+    内存文本，以单元正文首行记录归属。
     调 ``katex_render.run_render_check``（katex_validate.js，每个公式真渲染），
     把 ``line N`` 错误映射回所属单元。返回问题列表（fail-closed：渲染执行失败
     / 工具链缺失均记为问题，绝不静默放行）。"""
     parts = []
     starts = []  # (正文首行行号, unit)
-    line_no = 1  # 1-based；指向下一单元的 marker 行
+    line_no = 1  # 1-based，指向下一单元前的空行
     for u in units:
         if u["type"] not in ("item", "desc", "exercise", "chapter", "section"):
             continue
@@ -637,27 +634,17 @@ def _render_check_chapter(ext, out_dir, units):
             continue  # 标记问题已在主循环记过，渲染只看 DONE 单元
         if u["type"] in ("chapter", "section") and "$" not in body:
             continue
-        marker = "<!-- gate-render unit: %s -->" % u["file"]
-        nlines = len(body.rstrip("\n").splitlines())
-        parts.append(marker + "\n" + body.rstrip("\n"))
+        # 用空行隔开单元，不把文件名中的 $ 等字符交给渲染器。
+        body = body.rstrip("\n")
+        parts.append("\n" + body)
         starts.append((line_no + 1, u))
-        # 🔴 拼接用 "\n".join(parts)，part 之间**不产生空行**；每个 part 占
-        # 「1 行 marker + nlines 行正文」，故下一个 marker 行 = line_no + 1 + nlines。
-        # 旧实现多加了 1（按「marker 后有空行」计算），使每个单元累计偏移 1 行，
-        # 渲染错误被归到**上一个**单元（实测 ch1 报 0039、实为 0040），误导返修。
-        line_no += 1 + nlines
+        line_no += 2 + body.count("\n")
     if not parts:
         return []
-    # 🔴 单一进程级临时目录（pid 作用域，并行安全）：全章共享一个目录，末尾一次性
-    # ``shutil.rmtree`` 清理（1 次删除操作，而非每章 1 次 ``os.unlink``），避免单轮
-    # 反复跑全量门控时累计删除触发环境 bulk-delete 安全闸（实测 9 章 × 多轮 > 50
-    # 次删除即中止整轮门控，掩盖真实 PASS/FAIL）。
-    tmp_md = os.path.join(_gate_tmpdir(ext), "render_%s.md" % os.path.basename(out_dir))
-    with open(tmp_md, "w", encoding="utf-8") as f:
-        f.write("\n".join(parts) + "\n")
     try:
         from katex_render import run_render_check
-        rerrs = run_render_check(tmp_md)
+        with io.StringIO("\n".join(parts) + "\n") as source:
+            rerrs = run_render_check(source)
     except Exception as e:  # 🔴 fail-closed：渲染执行失败 = 门控不通过
         return ["真实渲染检查执行失败（fail-closed）：%r" % (e,)]
     out = []
@@ -675,77 +662,15 @@ def _render_check_chapter(ext, out_dir, units):
                 out.append("单元 %s 公式渲染失败（真实 KaTeX 渲染）：%s"
                            % (owner["file"], err))
                 continue
-        out.append("公式渲染检查（%s）：%s" % (tmp_md, err))
+        out.append("公式渲染检查（%s）：%s" % (out_dir, err))
     return out
-    # 🔴 临时目录由 ``_gate_cleanup_tmpdir`` 在 ``main`` 末尾与 ``atexit`` 统一清理；
-    # 不再逐文件 ``os.unlink``，避免单轮反复跑门控累计删除触发环境 bulk-delete 安全闸。
-
-
-_GATE_TMPDIR = None  # 进程级临时目录（懒创建）
-
-
-def _gate_tmpdir(ext):
-    """返回本进程唯一的门控渲染临时目录（pid 作用域，并行安全）。
-
-    🔴 全章共用一个目录，末尾 ``_gate_cleanup_tmpdir`` 一次性 ``shutil.rmtree``
-    清理——把删除操作从「每章 1 次」压到「每轮 1 次」，避免单轮反复跑全量门控累计
-    删除触发环境 bulk-delete 安全闸（实测 9 章 × 多轮 > 50 次删除即中止整轮门控）。"""
-    global _GATE_TMPDIR
-    d = os.path.join(ext, "_gate_render_tmp_%d" % os.getpid())
-    # 🔴 每次都 makedirs(exist_ok=True)：目录曾被外层回收（如测试用临时目录）
-    # 时重建，避免写入已删除目录报 FileNotFoundError。
-    os.makedirs(d, exist_ok=True)
-    _GATE_TMPDIR = d
-    return d
-
-
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
-def _gate_sweep_stale(ext):
-    """清理上一轮被安全闸中断遗留的临时产物（pid 已死才删，绝不误删并行门控）。
-
-    匹配 ``_gate_render_tmp_*``：旧版逐章 ``.md`` 文件 + 本版进程级临时目录。本进程
-    自己的目录（``_gate_render_tmp_<本pid>``）跳过；其它 pid 若仍存活也跳过。"""
-    for p in glob.glob(os.path.join(ext, "_gate_render_tmp_*")):
-        name = os.path.basename(p)
-        m = re.match(r"_gate_render_tmp_(?:ch\d+_)?(\d+)(?:\.md)?$", name)
-        if m:
-            pid = int(m.group(1))
-            if pid == os.getpid():
-                continue
-            if _pid_alive(pid):
-                continue  # 并行门控在用，跳过
-        try:
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.unlink(p)
-        except OSError:
-            pass
-
-
-def _gate_cleanup_tmpdir():
-    """末尾统一清理本进程临时目录（1 次 rmtree，替代旧版每章 os.unlink）。"""
-    global _GATE_TMPDIR
-    if _GATE_TMPDIR is not None:
-        try:
-            shutil.rmtree(_GATE_TMPDIR, ignore_errors=True)
-        finally:
-            _GATE_TMPDIR = None
-
-
-atexit.register(_gate_cleanup_tmpdir)
 
 
 def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
-                 tolerate_draft=False):
+                 tolerate_draft=False, *, review=None):
     """门控单章。返回 (ok, detail)。detail 为逐条问题或通过说明。
+
+    传入 review 列表还会收到本章的非阻断提示，供合并及翻译入口直接显示。
 
     ``units_sub``：单元子目录名——``units``（源语言单元，默认）或
     ``units-translate``（翻译单元；2026-09-03 起翻译并入本流程，
@@ -1074,7 +999,11 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
     # 这正是「全绿仍读起来次序混乱」的根因。真值取契约节点 page_start（源书物理页序，
     # 比契约列表序更可靠，列表序可能被陈旧拆分排乱）。章末 dash 习题（N-M）豁免。
     problems.extend(check_unit_order(contract, units))
-    problems.extend(duplicate_bodies(included_bodies))
+    # 与最终校验共用相邻单元检查。尚需对读原页的提示也要在翻译前可见。
+    chapter_notes = []
+    problems.extend(duplicate_bodies(included_bodies, review=chapter_notes))
+    if review is not None:
+        review.extend(chapter_notes)
     if formula_on:
         ignored = reference_ignores(ext, chapter_label(ch_key), formula_ignore)
         problems.extend(unit_reference_problems(included_bodies, ignored))
@@ -1223,12 +1152,13 @@ def gate_chapter(ext, ch_key, units_sub="units", only_unit=None,
     problems.extend(_render_check_chapter(ext, out_dir, units))
     # 🔴 ⑳ 的**分桶计数永远随 detail 打印**（PASS 也打）：门控没有 WARN 通道，量不到的
     # 档（未登记 src / 题注自己脏）只在 FAIL 时打就等于静音。
+    notes = "".join(f"\n  [复核] {line}" for line in chapter_notes)
     if problems:
         return False, "%s 门控未通过（%d 处）：\n  %s\n  %s" % (
-            chapter_label(ch_key), len(problems), "\n  ".join(problems), alt_note)
+            chapter_label(ch_key), len(problems), "\n  ".join(problems), alt_note) + notes
     return True, "%s 门控通过：%d 个单元全部改好（含 %d 个编号项，含真实 KaTeX 渲染）｜ %s" % (
         chapter_label(ch_key), len(units), sum(1 for u in units if u["type"] == "item"),
-        alt_note)
+        alt_note) + notes
 
 
 def main():
@@ -1254,7 +1184,6 @@ def main():
         return 2
     ext = argv[0]
     prime_chapter_kinds(ext)  # 🔴 灌注 kind 注册表（Supplement 前缀依赖 chapter_map）
-    _gate_sweep_stale(ext)    # 🔴 清上一轮被安全闸中断遗留的临时产物（pid 已死才删）
     try:
         chapters = [int(x) for x in argv[1:]]
     except ValueError:
@@ -1287,7 +1216,6 @@ def main():
         print(("[PASS] " if ok else "[FAIL] ") + detail)
         if not ok:
             all_ok = False
-    _gate_cleanup_tmpdir()  # 🔴 统一清理本进程临时目录（1 次 rmtree）
     return 0 if all_ok else 1
 
 

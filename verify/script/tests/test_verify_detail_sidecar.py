@@ -133,6 +133,40 @@ class SidecarTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.ext, VD.SUBDIR)),
                          "全空不得建目录污染书树")
 
+    def test_reused_views_retain_every_chapter_language_and_input_file(self):
+        for key, language in [(2, "cn"), (3, "cn"), (2, "en"), ("B", "en")]:
+            parts = [os.path.join(self.ext, f"{key}_{i}_{language}.md") for i in [1, 2]]
+            r = _base_r(self.ext, md=f"._verify_merged_view_{language}.md", ch=key,
+                        section_files=parts, warnings=["example"])
+            r["md_order_stats"]["content_review"] = [f"{key}-{language}-{i}" for i in range(15)]
+            verdict, out = self._run(r)
+            self.assertEqual(verdict, "PASS")
+            path = VD.detail_path(self.ext, r["md"], key)
+            self.assertIn(path, out)
+        receipts = list((Path(self.ext) / VD.SUBDIR).glob("*.json"))
+        self.assertEqual(len(receipts), 4)
+        for path in receipts:
+            payload = json.loads(path.read_text(encoding="utf8"))
+            language = path.stem.rsplit("_", 1)[-1]
+            key = payload["chapter"]
+            self.assertEqual(payload["section_files"], [f"{key}_{i}_{language}.md" for i in [1, 2]])
+            self.assertEqual(payload["detail"]["md_order_stats"]["content_review"][-1],
+                             f"{key}-{language}-14")
+        self.assertTrue(any("appendixB" in p.name for p in receipts))
+
+    def test_missing_output_does_not_hide_truncated_findings(self):
+        r = _base_r(section_boundary_findings=[
+            {"kinds": ["prose_heading"], "detail": f"title-{i}"} for i in range(41)])
+        r["md_order_stats"]["content_review"] = [f"transition-{i}" for i in range(13)]
+        verdict, out = self._run(r)
+        self.assertEqual(verdict, "PASS")
+        self.assertIn("transition-12", out)
+        self.assertIn("title-40", out)
+
+    def test_invalid_key_cannot_escape_detail_directory(self):
+        self.assertIsNone(VD.dump(_base_r(self.ext, ch="../../elsewhere",
+                                         md="._verify_merged_view_en.md", mentioned_only=["a"])))
+
     def test_nonblocking_buckets_are_carried_verbatim(self):
         r = _base_r(
             self.ext,

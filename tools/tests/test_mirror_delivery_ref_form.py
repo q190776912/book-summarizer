@@ -335,6 +335,20 @@ class RefForm(unittest.TestCase):
 class RefFormInternals(unittest.TestCase):
     """派生层的三条形状判据（不建书树，直接打函数）。"""
 
+    def test_distinct_refs_preserve_starred_and_nested_tags_across_lines(self):
+        mp = rf.build_map(["I.3", "I.4"], 1)
+        text = "(1.3) " + r"\tag*{(1.4)}" + "\n" + r"\tag{\text{(1.3)}} (1.4)"
+        new, hits = rf.rewrite(text, mp)
+        self.assertEqual(new, "(I.3) " + r"\tag*{(1.4)}" + "\n" + r"\tag{\text{(1.3)}} (I.4)")
+        self.assertEqual(hits, [(1, "(1.3)", "(I.3)"), (2, "(1.4)", "(I.4)")])
+
+    def test_multiline_tag_keeps_line_numbers_and_literal_text(self):
+        mp = rf.build_map(["I.3"], 1)
+        protected = "\\tag{\\text{(1.3)}\r\n(1.3)}\r\n\x00TAG0\x00 "
+        new, hits = rf.rewrite(protected + "(1.3)", mp)
+        self.assertEqual(new, protected + "(I.3)")
+        self.assertEqual(hits, [(3, "(1.3)", "(I.3)")])
+
     def test_roman_only_for_1_to_3999(self):
         self.assertEqual(rf.roman(1), u"I")
         self.assertEqual(rf.roman(4), u"IV")

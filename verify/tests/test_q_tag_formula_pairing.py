@@ -26,22 +26,23 @@ import tempfile
 import unittest
 from pathlib import Path
 
-for _c in [Path(__file__).resolve(), *Path(__file__).resolve().parents]:
-    if (_c / "SKILL.md").exists():
-        _ROOT = str(_c)
-        break
-else:
-    _ROOT = str(Path(__file__).resolve().parents[2])
-for _p in (_ROOT, os.path.join(_ROOT, "lib")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-import lib.boot as _boot
-_boot.setup()
+
+def _bootstrap():
+    parents = Path(__file__).resolve().parents
+    root = next((p for p in parents if (p / "SKILL.md").is_file()), parents[2])
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from lib import boot
+    boot.setup()
+
+
+_bootstrap()
 
 from tag_formula_pairing import (norm_math, pairing_problems,               # noqa: E402
                                  connector_share, printed_tag_bodies,
                                  summary_tag_bodies, _ratio, _containment,
                                  _CONTAINMENT_EXEMPT)
+from tools.q_tag_mismatch_census import census_book                         # noqa: E402
 
 
 def _page(pg, labels, formulas):
@@ -61,7 +62,9 @@ class _Fixture(unittest.TestCase):
     HI = 0.80
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="q_tm_")
+        tmp = tempfile.TemporaryDirectory(prefix="q_tm_")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
         self.book = self.tmp
         self.ext = os.path.join(self.tmp, "_extract")
         os.makedirs(self.ext)
@@ -253,6 +256,55 @@ class TestLabelShapesAndNormalization(_Fixture):
         led = printed_tag_bodies(self.ext, 20, 1, 2, ncomp=3, lead="digit")
         self.assertNotIn("20.5.1", led)
 
+    def test_multiline_formula_keeps_both_rows_without_borrowing_from_next_label(self):
+        # 两个标签的 80px 窗口相交，第一式第二行重复识别。每行只归最近的标签。
+        self._write_pages({
+            1: _page(1, [(100, "(2.6.1)"), (160, "(2.6.2)")],
+                     [(80, E1), (110, E2), (111, E2), (160, E3)]),
+        })
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1 + " " + E2])
+        self.assertEqual(led["2.6.2"], [E3])
+
+    def test_equidistant_row_is_assigned_once(self):
+        self._write_pages({
+            1: _page(1, [(100, "(2.6.1)"), (130, "(2.6.2)")],
+                     [(90, E1), (112, E2), (130, E3)]),
+        })
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1 + " " + E2])
+        self.assertEqual(led["2.6.2"], [E3])
+
+    def test_nearby_inline_formula_and_other_column_are_not_continuations(self):
+        page = _page(1, [(100, "(2.6.1)")], [(100, E1), (155, E2), (105, E3)])
+        page["formulas"][2]["bbox"] = [580, 105, 890, 125]
+        self._write_pages({1: page})
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1])
+
+    def test_two_ocr_readings_of_one_physical_row_are_not_concatenated(self):
+        # 同一行的两个 OCR 框中心落在彼此框内，转写不同也只取最近的主行。
+        self._write_pages({1: _page(1, [(100, "(2.6.1)")],
+                                    [(92, E1 + "x"), (97, E1)])})
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1])
+
+    def test_nearby_text_math_only_touches_edge_of_display(self):
+        page = _page(1, [(100, "(2.6.1)")], [(89, E1), (112, E2)])
+        page["formulas"][1]["bbox"] = [345, 112, 510, 132]
+        self._write_pages({1: page})
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1])
+
+    def test_shared_array_is_not_displaced_by_later_inline_math(self):
+        page = _page(1, [(100, "(2.6.1)"), (130, "(2.6.2)")],
+                     [(110, E1), (180, E2)])
+        page["formulas"][0]["bbox"] = [60, 86, 380, 150]
+        self._write_pages({1: page})
+        led = printed_tag_bodies(self.ext, 2, 1, 1, ncomp=3, lead="digit")
+        self.assertEqual(led["2.6.1"], [E1])
+        self.assertEqual(led["2.6.2"], [E1])
+
     def test_fragment_line_does_not_steal_the_label(self):
         r"""兜底窗口里的**碎片行**不得冒充账身（Katok p669 (20.5.7) 实测，2026-10-03）：
         右缘号与式子之间夹着 OCR 拆出的 `i = u , s` 一类短行，逐字最近的是碎片，
@@ -303,6 +355,52 @@ class TestLabelShapesAndNormalization(_Fixture):
         md = self._write_md([(E1, "2.6.1"), (E2, None), (E3, "2.6.3")])
         self.assertEqual([n for n, _b in summary_tag_bodies(md)],
                          ["2.6.1", "2.6.3"])
+
+
+class TestSplitChapterCensus(_Fixture):
+    """普查需要在同一语种的整章内核对相似式，同时保留命中所在的分节文件名。"""
+
+    def setUp(self):
+        super().setUp()
+        ext = Path(self.ext)
+        (ext / "verify_config.json").write_text(
+            json.dumps({"ch": {"formula": {"type": 3}}}), encoding="utf-8")
+        (ext / "chapter_map.json").write_text(
+            json.dumps({"chapters": [{"num": 2, "kind": 1, "start": 1, "end": 1}]}),
+            encoding="utf-8")
+        self._write_pages({
+            1: _page(1, [(100, "(2.1.1)"), (300, "(2.2.1)"), (500, "(2.3.1)")],
+                     [(100, E1), (300, E2), (500, E3)]),
+        })
+        self.first = "Chapter2_2.1_first.md"
+        self.second = "Chapter2_2.2_second.md"
+        self._write_md([(E2.replace("tilde{h}", "tilde{k}"), "2.1.1")], self.first)
+
+    def _hits(self, lang=None):
+        return [(ch, language, name, row["number"]) for ch, language, name, row in
+                census_book(self.book, self.HI, 12, only_lang=lang)]
+
+    def test_better_match_in_later_section_resolves_candidate(self):
+        self.assertEqual(self._hits(), [(2, "en", self.first, "2.1.1")])
+        self._write_md([(E2, "2.2.1")], self.second)
+        self.assertEqual(self._hits(), [])
+
+    def test_cross_section_shift_still_names_both_files(self):
+        self._write_md([(E3, "2.2.1")], self.second)
+        self.assertEqual(self._hits(), [(2, "en", self.first, "2.1.1"),
+                                        (2, "en", self.second, "2.2.1")])
+
+    def test_correct_translation_cannot_clear_source_mismatch(self):
+        self._write_md([(E2, "2.2.1")], "第2章_2.2_第二节.md")
+        self.assertEqual(self._hits(), [(2, "en", self.first, "2.1.1")])
+        self.assertEqual(self._hits("cn"), [])
+
+    def test_original_language_has_its_own_group_and_filter(self):
+        name = "Original-de-Chapter2_2.1_Erster.md"
+        self._write_md([(E2, "2.1.1")], name)
+        self._write_md([(E2, "2.2.1")], self.second)
+        self.assertEqual(self._hits("de"), [(2, "de", name, "2.1.1")])
+        self.assertEqual(self._hits("en"), [])
 
 
 class TestCensusFalsePositivesAreSilent(_Fixture):

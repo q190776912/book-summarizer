@@ -10,6 +10,8 @@
 
 > 本文件是《结构契约 + verify 基准》的**唯一权威（SSOT）**。底层扫描/抽取（`scan_skeleton.py` / `extract_items*.py`）仅作为 `build_structure.py` 的内部依赖被调用；本阶段只跑 `build_structure.py` 产 JSON。
 
+遇到跨页证明或续题时，检查新标题的实际纵坐标。若它落在页顶，而原页中部才出现节名或习题号，前一项的结尾可能被分给下一项。节头排序与正文归属共用 `build_structure._section_y`，折行标题必须同页、近邻且横向重叠。题号与题干、公式与证毕符可能被 OCR 读成多个轻微错行的块。定位测试见 [跨页和同行边界](script/tests/test_ocr_boundaries.py)。
+
 ## 前置
 - 全书 `page_*.json` 已落盘且过 MM Repair（extract 主流程出口满足）。
 - `verify_config.json` 已就绪（编号模式由 `ordinal` 自动判定；图检测是否完成不影响本产物）。

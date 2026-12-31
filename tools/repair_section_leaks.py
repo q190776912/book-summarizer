@@ -67,6 +67,7 @@ _boot.setup()
 
 import io
 import check_section_leak as csl  # noqa: E402  锚点/判据只此一份
+from lib.unit_markers import is_unit_marker_line, marker_line_mismatch
 from data.book_structure.book_structure import (  # noqa: E402
     BookStructure, chapter_json_path, unit_dir_name, chapter_label)
 
@@ -649,6 +650,17 @@ def _para_print_page(ext, ch, para_lines, page_lo, page_hi):
     return pos[0] if pos else None
 
 
+def _orphan_source_page(ext, ch_key, record, page_lo, page_hi):
+    """双语清单共用源侧正文定位印刷页，跳过单元标记和空行。"""
+    path = os.path.join(manifest_dir(ext, ch_key, "units"), record.get("file") or "")
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            first = next((line for line in f if line.strip() and not is_unit_marker_line(line)), "")
+    except (OSError, UnicodeError):
+        return None
+    return _para_print_page(ext, ch_key, [first], page_lo, page_hi)
+
+
 def _split_body_at(body_lines, n_paras):
     """在段落 n_paras 结束处切一刀，返回 (moved_lines, kept_lines)。
 
@@ -744,7 +756,7 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
     ch_num = chapter_num(ch_key)
     sides = sides_of(ext, ch_key)
     subtree_keys = {nk(n) for n in walk_unit_nodes(home) if nt(n) == "section"}
-    man_src = load_manifest(ext, ch_key, "units")
+    man_src = sides[0][1]
     recs = [r for r in man_src["units"]
             if str(r.get("key")) == desc_key and str(r.get("type")) == "desc"]
     if len(recs) != 1:
@@ -753,30 +765,43 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
 
     # 1) 双侧按行切片（只读；空行逐字保留）
     splits = {}
-    for side, _man in sides:
+    paragraph_counts = {}
+    for side, man in sides:
+        matching = [r for r in man["units"] if rec_sig(r) == ("desc", desc_key)]
+        if (len(matching) != 1 or matching[0].get("file") != rec["file"]
+                or matching[0].get("id") != rec["id"]):
+            raise RuntimeError(f"{side} 的 {desc_key} 与源侧单元不匹配")
         up = os.path.join(manifest_dir(ext, ch_key, side), rec["file"])
-        with io.open(up, encoding="utf-8") as f:
+        with io.open(up, encoding="utf-8-sig", newline="") as f:
             text = f.read()
         nl = "\r\n" if "\r\n" in text else "\n"
-        lines = text.split("\n")
+        lines = text.replace("\r\n", "\n").split("\n")
+        problem = marker_line_mismatch(lines[0], matching[0], side)
+        if problem or not lines[0].startswith("<!-- book-summarizer DONE unit:"):
+            raise RuntimeError(problem or f"{side} 的 {desc_key} 尚未定稿")
         body = lines[1:]
         while body and not body[-1].strip():
             body.pop()
         n_paras_all = len(_split_paragraphs(body))
+        paragraph_counts[side] = n_paras_all
         if n_paras_all <= n_paras:
             raise RuntimeError("%s 段落数 %d ≤ 切点 %d" % (side, n_paras_all, n_paras))
         moved, kept = _split_body_at(body, n_paras)
         splits[side] = (up, lines, moved, kept, nl)
+    if len(set(paragraph_counts.values())) != 1:
+        raise RuntimeError(f"源译段落数不一致，无法按同一切点拆分 {paragraph_counts}")
     print("   切点 %s：前 %d 段 → §%s 尾部；其余 %d 段留在原地"
           % (desc_key, n_paras, home_key,
-             len(splits["units"][3])))
+             paragraph_counts["units"] - n_paras))
 
     used_keys = set()
     for _side, _man in sides:
         for r in _man["units"]:
             used_keys.add(str(r.get("key") or ""))
     newkey = _next_desc_key(ch_node, used_keys)
-    pos = _para_print_pos(ext, ch_key, [splits["units"][2][0]],
+    first_lines = {side: next(line for line in split[2] if line.strip())
+                   for side, split in splits.items()}
+    pos = _para_print_pos(ext, ch_key, [first_lines["units"]],
                           int(csl._node_f(parent, "page_start") or 1),
                           int(csl._node_f(parent, "page_end") or 1))
     pg = pos[0] if pos else int(csl._node_f(parent, "page_start") or 1)
@@ -792,7 +817,7 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
              home_key,
              "子树（按 (page,y) 锚序）" if pos else ""))
     for side in splits:
-        print("   [%s] 首行: %s" % (side, splits[side][2][0][:90]))
+        print("   [%s] 首行: %s" % (side, first_lines[side][:90]))
     if dry_run:
         return newkey
 
@@ -812,7 +837,7 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
     #    锚 (322,160) 必须排到子节 U2（锚 (322,1070)）之前，仅按页比较会插到
     #    U2 子树之后（整段 §U2 内容被新节点压在后面）。
     subs = home.setdefault("sub_sec", [])
-    cpos = len(subs)
+    cpos = 0 if new_anchor is not None else len(subs)
     if new_anchor is not None:
         for i, c in enumerate(subs):
             if c is node:
@@ -835,11 +860,17 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
     backup.touch(chapter_json_path(ext, ch_key))
     with io.open(chapter_json_path(ext, ch_key), "w", encoding="utf-8") as f:
         json.dump(ch_node, f, ensure_ascii=False, indent=1)
-    sig_seq = [node_sig(n) for n in walk_unit_nodes(ch_node)]
+    # 插入位置只从更新后的契约前序推导一次，避免两份清单各自重算锚序。
+    sig_seq = [node_sig(n) for n in walk_unit_nodes(home) if n is not home]
+    new_index = sig_seq.index(("desc", newkey))
+    sig_seq.pop(new_index)
+    known_sigs = set(sig_seq)
+    page_lo = int(csl._node_f(home, "page_start") or 1)
+    page_hi = int(csl._node_f(parent, "page_end") or 1) + 2
 
-    # 4) 双侧单元切分 + manifest（新记录 append 后整体按契约序重排）
-    import hashlib
-    en_bodies = None
+    # 4) 双侧切分后按校验器相同的首行、空行和换行口径读取正文指纹。
+    from gate_units import _read_unit
+    source_hashes = {}
     for side, man in sides:
         d = manifest_dir(ext, ch_key, side)
         up, lines, moved, kept, nl = splits[side]
@@ -852,29 +883,24 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
         newfile = "%s_desc%s.md" % (newid, ("_" + newkey) if has_suffix else "")
         mark = ("<!-- book-summarizer DONE unit: id=%s type=desc key=%s name= -->"
                 % (newid, newkey))
-        new_body = list(moved)
-        kept_body = list(kept)
         new_up = os.path.join(d, newfile)
-        backup.mark_created(new_up)
-        with io.open(new_up, "w", encoding="utf-8",
-                     newline="") as f:
-            f.write(mark + "\n" + "\n".join(new_body).rstrip() + nl)
-        with io.open(up, "w", encoding="utf-8", newline="") as f:
-            f.write(lines[0] + "\n" + "\n".join(kept_body).rstrip() + nl)
-        import hashlib as _h
-        h_new = _h.sha1("\n".join(new_body).encode("utf-8")).hexdigest()
-        h_kept = _h.sha1("\n".join(kept_body).encode("utf-8")).hexdigest()
+        with io.open(new_up, "x", encoding="utf-8", newline=nl) as f:
+            backup.mark_created(new_up)
+            f.write(mark + "\n" + "\n".join(moved).rstrip("\n") + "\n")
+        with io.open(up, "w", encoding="utf-8", newline=nl) as f:
+            f.write(lines[0] + "\n" + "\n".join(kept).rstrip("\n") + "\n")
+        h_new, h_kept = _read_unit(new_up)[-1], _read_unit(up)[-1]
+        if not h_new or not h_kept:
+            raise RuntimeError(f"{side} 拆分后无法读取单元正文指纹")
         # 🔴 译侧记录必须带 src_hash（= 对应**源**单元正文的 sha1，与 parity
         # 判据 6 同源）；源改了而译侧快照不更新 = fail-closed 漂移（do Carmo 实测）
         new_rec = {"id": newid, "file": newfile, "type": "desc",
                    "ntype": "description", "key": newkey, "name": "",
                    "tags": [], "images": [], "content": 0, "hash": h_new}
         if side == "units":
-            en_bodies = {"new": "\n".join(new_body).rstrip(),
-                         "kept": "\n".join(kept_body).rstrip()}
+            source_hashes = {newkey: h_new, desc_key: h_kept}
         else:
-            new_rec["src_hash"] = _h.sha1(
-                en_bodies["new"].encode("utf-8")).hexdigest()
+            new_rec["src_hash"] = source_hashes[newkey]
         # 🔴 span 局部重排：U8 一类子树存在既有契约↔manifest 序漂移（Lee ch9
         # 实测：命题9.41 契约第 71 位、manifest 第 72 位内容之后），全量重排会
         # 被孤儿记录（契约已删、manifest 还在的 desc）卡死——只在 home 子树的
@@ -887,100 +913,31 @@ def run_desc_split(ext, book_dir, ch_key, desc_key, n_paras, home_key,
                 and str(man["units"][j].get("key")) not in subtree_keys):
             j += 1
         span = man["units"][i0 + 1:j]
-        # 契约子树含刚插入的新节点（D39），但 span 此刻还没有它的记录——
-        # 配对集排除新节点，新记录由页序规则单独插入
-        sub_nodes = [n for n in walk_unit_nodes(home)
-                     if n is not home and nk(n) != newkey]
-        want = Counter(node_sig(n) for n in sub_nodes)
-        # 🔴 Lee ch9 实测：契约 desc 键有历史缺口（D3/D7/D17/D23/D31/D37 的节点
-        # 已删、manifest 记录还在且参与 merge）——配对记录按契约子树序重排，
-        # **孤儿记录按原序号回插**（内容零丢失）；孤儿落在子树外则照旧 fail-closed。
-        orphan_pos, matched = [], []
-        for k, r in enumerate(span):
-            if rec_sig(r) in want and want[rec_sig(r)] > 0:
-                matched.append(r)
-            else:
-                orphan_pos.append(k)
-        def _orphan_page(r):
-            # 孤儿记录的印刷页（单元首行在页 JSON 的行首命中；无证据 = None）
-            up = os.path.join(manifest_dir(ext, ch_key, side), r.get("file") or "")
-            try:
-                with io.open(up, encoding="utf-8") as f:
-                    bl = f.read().splitlines()
-            except Exception:
-                return None
-            first = next((l for l in bl if l.strip()), "")
-            if len(first.strip()) < 12:
-                return None
-            return _para_print_page(ext, ch_key, [first],
-                                    int(csl._node_f(home, "page_start") or 1),
-                                    int(csl._node_f(parent, "page_end") or 1) + 2)
-        have = Counter(rec_sig(r) for r in matched)
-        if want != have:
-            raise RuntimeError("home 子树跨度内契约↔manifest 多重集不一致：缺 %s / 多 %s"
-                               % (dict(want - have), dict(have - want)))
-        pools = {}
-        for r in matched:
-            pools.setdefault(rec_sig(r), []).append(r)
-        ordered = [pools[node_sig(n)].pop(0) for n in sub_nodes]
-        # 新记录按 (page,y) 锚序插入：第一个锚 > 新锚的节点之前——🔴 须含节
-        # 兄弟并比较 y（Lee ch12 实测：D3 的 home=父节 U1，新节点锚 (322,160)
-        # 必须排到子节 U2（锚 (322,1070)）之前，仅按页比较会插到 U2 子树后）
-        pos = len(ordered)
-        if new_anchor is not None:
-            for i, n in enumerate(sub_nodes):
-                a_n = (csl._section_anchor(ext, ch_key, n) if nt(n) == "section"
-                       else csl._node_anchor(ext, ch_key, n))
-                if a_n is None or a_n[1] is None:
-                    continue
-                if (a_n[0], a_n[1]) > new_anchor:
-                    pos = i
-                    break
+        # 只重排契约能识别的记录。孤儿保留在原跨度的原位置，不消耗契约槽位。
+        slots = [k for k, r in enumerate(span) if rec_sig(r) in known_sigs]
+        try:
+            ordered = _realigned_by([span[k] for k in slots], sig_seq, rec_sig)
+        except ValueError as exc:
+            raise RuntimeError(f"home 子树跨度内契约↔manifest {exc}") from exc
+        final = list(span)
+        for k, record in zip(slots, ordered):
+            final[k] = record
+
+        # 只在前后两个契约槽位之间比较孤儿的印刷页，新记录始终只插入一次。
+        pos = slots[new_index - 1] + 1 if new_index else 0
+        stop = slots[new_index] if new_index < len(slots) else len(final)
+        while pos < stop:
+            opg = _orphan_source_page(ext, ch_key, final[pos], page_lo, page_hi)
+            if opg is None or opg > pg:
                 break
-        ordered.insert(pos, new_rec)
-        # 孤儿按原 span 序号回插（new_rec 占位后序号 +1 平移）
-        final = []
-        oi, mi = 0, 0
-        shift = 0
-        total = len(span) + 1
-        new_emitted = False
-        for k in range(total):
-            if oi < len(orphan_pos) and k == orphan_pos[oi] + shift:
-                op = span[orphan_pos[oi]]
-                # 🔴 孤儿印面页晚于新节点页（例9.45 p249 > D39 p246，Lee ch9
-                # 实测）时新记录先出，否则页序倒退被 ⑪ 拒
-                if (not new_emitted and mi < len(ordered)
-                        and ordered[mi] is new_rec):
-                    opg = _orphan_page(op)
-                    if opg is None or opg > pg:
-                        final.append(new_rec)
-                        new_emitted = True
-                final.append(op)
-                oi += 1
-            elif mi < len(ordered):
-                r = ordered[mi]
-                if r is new_rec:
-                    new_emitted = True
-                    shift = 1
-                final.append(r)
-                mi += 1
-            else:
-                break
-        if not new_emitted:
-            final.append(new_rec)
-        while oi < len(orphan_pos):
-            final.append(span[orphan_pos[oi]])
-            oi += 1
-        while mi < len(ordered):
-            final.append(ordered[mi])
-            mi += 1
+            pos += 1
+        final.insert(pos, new_rec)
         man["units"] = man["units"][:i0 + 1] + final + man["units"][j:]
         for r in man["units"]:
-            if str(r.get("key")) == desc_key and str(r.get("type")) == "desc"                     and r.get("id") == rec.get("id"):
+            if rec_sig(r) == ("desc", desc_key) and r.get("id") == rec["id"]:
                 r["hash"] = h_kept
                 if side == "units-translate":
-                    r["src_hash"] = _h.sha1(
-                        en_bodies["kept"].encode("utf-8")).hexdigest()
+                    r["src_hash"] = source_hashes[desc_key]
         write_manifest(ext, ch_key, side, man, backup)
         print("   [%s] 新单元 %s（%d 行）+ %s 缩短（hash/src_hash 更新，manifest 已按契约序重排）"
               % (side, newfile, len(moved), rec["file"]))
@@ -1078,18 +1035,6 @@ def _manifest_rehome_span(man, home_key, subtree_keys, sub_nodes,
         pools.setdefault(rec_sig(r), []).append(r)
     ordered = [pools[node_sig(n)].pop(0) for n in sub_nodes]
 
-    def _orphan_page(r):
-        up = os.path.join(manifest_dir(ext, ch_key, side), r.get("file") or "")
-        try:
-            with io.open(up, encoding="utf-8") as f:
-                bl = f.read().splitlines()
-        except Exception:
-            return None
-        first = next((l for l in bl if l.strip()), "")
-        if len(first.strip()) < 12:
-            return None
-        return _para_print_page(ext, ch_key, [first], 1, 10 ** 6)
-
     def _moved_page(r):
         n = next((n for n in sub_nodes if node_sig(n) == rec_sig(r)), None)
         return int(csl._node_f(n, "page_start") or 0) if n is not None else None
@@ -1100,8 +1045,9 @@ def _manifest_rehome_span(man, home_key, subtree_keys, sub_nodes,
         if oi < len(orphan_pos) and k == orphan_pos[oi]:
             op = span[orphan_pos[oi]]
             if mi < len(ordered) and id(ordered[mi]) in moved_ids:
-                opg = _orphan_page(op)
                 mpg = _moved_page(ordered[mi])
+                # 只需判断孤儿是否在移动目标页之前，未知或更晚都让新记录先出。
+                opg = _orphan_source_page(ext, ch_key, op, 1, mpg) if mpg else None
                 if opg is None or mpg is None or opg > mpg:
                     final.append(ordered[mi])
                     mi += 1
@@ -1322,10 +1268,10 @@ def main(argv=None):
     if args.desc_split or args.move or args.set_page:
         backup = Backup(ext, "%s_manual" % ts, dry_run=not args.apply)
         try:
+            if not want or len(want) != 1:
+                raise SystemExit("[repair] 手工返修须用 --ch 指定唯一章节")
+            chapter_key = next(iter(want))
             if args.desc_split:
-                if not want:
-                    raise SystemExit("[repair] --desc-split 必须配合 --ch <章> 指定章")
-                chapter_key = list(want)[0]
                 for spec in args.desc_split:
                     parts = str(spec).split(":")
                     if len(parts) != 3 or not parts[1].isdigit():
@@ -1337,9 +1283,6 @@ def main(argv=None):
                                    backup, dry_run=not args.apply)
                 tally["ok"] += 1
             if args.move or args.set_page:
-                if not want:
-                    raise SystemExit("[repair] --move/--set-page 必须配合 --ch <章> 指定章")
-                chapter_key = list(want)[0]
                 moves = []
                 for spec in args.move or []:
                     parts = str(spec).split(":")
@@ -1368,7 +1311,7 @@ def main(argv=None):
         print("TOTAL %s" % dict(tally))
         if not args.apply:
             print("（dry-run：未写盘；--apply 执行）")
-        return 0
+        return 1 if tally["fail"] else 0
 
     for chapter in bs.chapters:
         ck = str(chapter.key)
@@ -1477,7 +1420,7 @@ def main(argv=None):
     print("TOTAL %s" % dict(tally))
     if not args.apply:
         print("（dry-run：未写盘；--apply 执行）")
-    return 0
+    return 1 if tally["fail"] else 0
 
 
 if __name__ == "__main__":

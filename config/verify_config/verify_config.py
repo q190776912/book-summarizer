@@ -92,6 +92,13 @@ class ConfigError(Exception):
     """
 
 
+def _integer_code(value):
+    """兼容旧配置里的整数字符串，但不把布尔值或小数截成有效编号。"""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"expected integer code, got {value!r}")
+    return int(value)
+
+
 # --- grouping scope (per GroupConfig) --------------------------------------
 # Replaces the old SEP_COMBINED / SEP_PER_TYPE `separate_types` switch.  Each
 # GroupConfig now carries its own `scope` (the counter reset boundary), so a
@@ -1046,11 +1053,11 @@ class BookConfig:
                         f"（no-default / must-match 规则）。"
                         f' 例：{{"type": 3, "name": ["uncat"], "scope": 2}}')
                 try:
-                    t = int(g.get('type'))
-                except (TypeError, ValueError):
+                    t = _integer_code(g['type'])
+                except (TypeError, ValueError) as exc:
                     raise ConfigError(
                         f"[CONFIG] ordinal[{i}].type={g.get('type')!r} 不是合法整数"
-                        f"（编号体例匹配不成功）。")
+                        f"（编号体例匹配不成功）。") from exc
                 if t not in ORDINAL_CODES:
                     raise ConfigError(
                         f"[CONFIG] ordinal[{i}].type={t} 非法（合法码 "
@@ -1093,11 +1100,11 @@ class BookConfig:
                 # 允许省略，给一个不会被读到的占位值即可。
                 if 'scope' in g:
                     try:
-                        sc = int(g['scope'])
-                    except (TypeError, ValueError):
+                        sc = _integer_code(g['scope'])
+                    except (TypeError, ValueError) as exc:
                         raise ConfigError(
                             f"[CONFIG] ordinal[{i}].scope={g['scope']!r} 不是合法整数"
-                            f"（应 1=book/2=chapter/3=section）。")
+                            f"（应 1=book/2=chapter/3=section）。") from exc
                     if sc not in (SCOPE_BOOK, SCOPE_CHAPTER, SCOPE_SECTION):
                         raise ConfigError(
                             f"[CONFIG] ordinal[{i}].scope={sc} 非法（应 "
@@ -1190,11 +1197,11 @@ class BookConfig:
                     ' 例：{"type": 2, "scope": 2, "ignore": []}'
                     % (_formula_map.get('type'),))
             try:
-                _fs = int(_formula_map['scope'])
-            except (TypeError, ValueError):
+                _fs = _integer_code(_formula_map['scope'])
+            except (TypeError, ValueError) as exc:
                 raise ConfigError(
                     "[CONFIG] formula.scope=%r 不是合法整数（应 1/2/3）。"
-                    % (_formula_map['scope'],))
+                    % (_formula_map['scope'],)) from exc
             if _fs not in (SCOPE_BOOK, SCOPE_CHAPTER, SCOPE_SECTION):
                 raise ConfigError(
                     "[CONFIG] formula.scope=%d 非法（应 1=book/2=chapter/3=section）。"

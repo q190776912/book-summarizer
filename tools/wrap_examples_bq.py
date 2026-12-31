@@ -148,8 +148,8 @@ def main():
         print('Usage: python wrap_examples_bq.py <book_dir>')
         sys.exit(2)
     d = sys.argv[1]
-    files = sorted(glob.glob(os.path.join(d, '第*.md')) +
-                   glob.glob(os.path.join(d, 'Chapter*.md')))
+    files = sorted(glob.glob(os.path.join(glob.escape(d), '第*.md')) +
+                   glob.glob(os.path.join(glob.escape(d), 'Chapter*.md')))
     if not files:
         print('No 第*.md / Chapter*.md found in', d)
         sys.exit(1)

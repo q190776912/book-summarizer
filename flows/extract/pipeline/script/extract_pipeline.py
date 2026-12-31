@@ -69,7 +69,7 @@ def log(msg):
 def existing_pages(extract_dir):
     """Set of page numbers for which page_<n>.json already exists."""
     nums = set()
-    for f in glob.glob(os.path.join(extract_dir, "page_*.json")):
+    for f in glob.glob(os.path.join(glob.escape(extract_dir), "page_*.json")):
         m = re.search(r"page_(\d+)\.json$", f)
         if m:
             nums.add(int(m.group(1)))

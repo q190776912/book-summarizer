@@ -131,6 +131,22 @@ def test_chinese_merged_view_is_located_with_translated_units():
         assert "10.1" in probs[0] and "10.2" in probs[0]
 
 
+def test_bom_and_language_alias_do_not_disable_delivery_checks(tmp_path):
+    layer = _layer()
+    ext = _fake_book(str(tmp_path))
+    base = Path(ext) / "book_structure"
+    for path in [base / "ch10.json", base / "units/ch10/manifest.json",
+                 base / "units-translate/ch10/manifest.json"]:
+        text = path.read_text(encoding="utf8").replace('"cn"', '"zh-Hans"')
+        path.write_text(text, encoding="utf-8-sig")
+    contract, units = layer._locate(ext, "10")
+    assert contract and units
+    problems, stats = layer._delivered_order_text(
+        ext, "10", "本节是 10.2 的中文正文。\n\n本节是 10.1 的中文正文。", "cn", contract)
+    assert stats["units_dir"] == "units-translate" and stats["located"] == 2
+    assert len(problems) == 1
+
+
 def test_local_reference_does_not_depend_on_a_unit_text_mismatch(tmp_path):
     from types import SimpleNamespace
     layer = _layer()

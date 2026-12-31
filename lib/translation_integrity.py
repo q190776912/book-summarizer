@@ -40,6 +40,22 @@ def _lost_parts(source, target):
     return [f"({k})" for k in parts if k not in present]
 
 
+_UP_TO_DIFFEO = re.compile(r"\bup\s+to\s+(?:a\s+)?diffeomorphisms?\b", re.I)
+_UP_TO_HOMEO = re.compile(r"\bup\s+to\s+(?:a\s+)?homeomorphisms?\b", re.I)
+
+
+def equivalence_conflict(source, target):
+    """按限定语比较。不要因同章同时讨论同胚与微分同胚而全局替换术语。"""
+    if not source:
+        return
+    if ("在同胚意义下" in target and _UP_TO_DIFFEO.search(source)
+            and not _UP_TO_HOMEO.search(source)):
+        return "等价关系不一致：up to diffeomorphism 对应“在微分同胚意义下”，请核对原句"
+    if ("自由同痕" in target and re.search(r"\bfreely homotopic\b|\bfree homotop(?:y|ies)\b", source, re.I)
+            and not re.search(r"\bisotop(?:y|ies|ic)\b", source, re.I)):
+        return "等价关系不一致：free homotopy 对应“自由同伦”，请核对原句"
+
+
 def _condition_loss(source, target):
     """只比较明确的前提，证明里的同名术语不能抵扣定理条件。"""
     if _UNBIASED.search(source):
@@ -64,7 +80,7 @@ def _condition_loss(source, target):
         return "统计术语不一致：原文为 uniformity，译为相合性，请核对估计量性质"
     if _quantities_conflict(source, target):
         return "统计术语不一致：sample quantities 指样本统计量，不能将其与总体量的匹配译为样本量相等"
-    return None
+    return equivalence_conflict(source, target)
 
 
 def uniformity_conflict(source):

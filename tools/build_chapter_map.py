@@ -202,7 +202,7 @@ def scan_headings(pages_dir: str):
     """
     headings = []
     title_lines = []
-    files = sorted(glob.glob(os.path.join(pages_dir, "page_*.json")))
+    files = sorted(glob.glob(os.path.join(glob.escape(pages_dir), "page_*.json")))
     for f in files:
         m = re.search(r"(\d+)", os.path.basename(f))
         if not m:
@@ -337,7 +337,7 @@ def scan_openers(pages_dir: str):
     使跨行标题（如 ``L^p`` / ``spaces`` 被拆成两行）也能拼出完整标题命中。
     """
     openers = []
-    files = sorted(glob.glob(os.path.join(pages_dir, "page_*.json")))
+    files = sorted(glob.glob(os.path.join(glob.escape(pages_dir), "page_*.json")))
     for fp in files:
         m = re.search(r"(\d+)", os.path.basename(fp))
         if not m:
@@ -686,7 +686,7 @@ def scan_cn_heads(pages_dir):
     页眉序列不看申报值，可纠正任意大的偏差，故作为最后的兜底真值。
     """
     out = {}
-    for fp in sorted(glob.glob(os.path.join(pages_dir, "page_*.json"))):
+    for fp in sorted(glob.glob(os.path.join(glob.escape(pages_dir), "page_*.json"))):
         m = re.search(r"page_(\d+)\.json", os.path.basename(fp))
         if not m:
             continue
@@ -769,7 +769,7 @@ def _set_range(rec, s, e):
 
 
 def _max_page(pages_dir):
-    files = sorted(glob.glob(os.path.join(pages_dir, "page_*.json")))
+    files = sorted(glob.glob(os.path.join(glob.escape(pages_dir), "page_*.json")))
     if not files:
         return 0
     m = re.search(r"(\d+)", os.path.basename(files[-1]))

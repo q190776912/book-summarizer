@@ -57,6 +57,16 @@ class LoadTimeOrdinalScopeValidation(unittest.TestCase):
                 BookConfig.from_dict(
                     {"ordinal": [{"type": 2, "name": ["uncat"], "scope": bad}]})
 
+    def test_invalid_codes_are_not_coerced_and_keep_the_cause(self):
+        for bad in (True, 2.5, "bad", []):
+            group = {"type": 2, "name": ["uncat"], "scope": 2}
+            for data in ({"ordinal": [{**group, "type": bad}]},
+                         {"ordinal": [{**group, "scope": bad}]},
+                         {"formula": {"type": 2, "scope": bad}}):
+                with self.assertRaises(ConfigError, msg=repr(data)) as ctx:
+                    BookConfig.from_dict(data)
+                self.assertIsInstance(ctx.exception.__cause__, (TypeError, ValueError))
+
     def test_valid_scopes_accepted(self):
         for good in (1, 2, 3):
             cfg = BookConfig.from_dict(

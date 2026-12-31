@@ -358,7 +358,7 @@ def _detect_section_hierarchy(extract_dir, max_depth=4, pages=None,
     """
     depths = set()
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     for pg in pages:
         try:
             with open(pg, encoding='utf-8') as f:
@@ -475,7 +475,7 @@ def _detect_chapter_local_sections(extract_dir, pages=None):
     hdr = {}
     body = {}
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     for pg in pages:
         try:
             with open(pg, encoding='utf-8') as f:
@@ -1059,7 +1059,7 @@ def detect_bare_number(extract_dir, formula_cfg, pages=None):
         return None  # MM Repair 未完成，统计不可靠 → 判不交
 
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     explicit_slot = 0   # 右对齐、带括号/标签的公式号落点数
     bare_slot = 0       # 右对齐、无任何包裹的裸 `N.M` 落点数
     for pg in pages:
@@ -1163,7 +1163,7 @@ def detect_formula(extract_dir, pages=None):
         return None
 
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     single_count = 0
     dotted_count = 0
     digit3_count = 0
@@ -1893,7 +1893,7 @@ def _detect_ordinal_from_pages(extract_dir, pages=None, letter_chapter=False, al
             'apply 真完成写出 _extraction_done.json）再生成配置。'
             '严禁手写/手改 verify_config.json 绕过本护栏。')
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     label_res = _build_label_heading_regexes(letter_chapter=letter_chapter)
     headings = []   # (canon_idx, raw_form, comps_tuple)
     heading_texts = []   # 原始「标签+编号」条头串，喂给 OrdinalStyle.detect_style 判族
@@ -2105,7 +2105,7 @@ def _detect_exercise_counter(extract_dir, pages=None):
     # ordinal that OPENS its block (an exercise item, not a sentence-internal list)
     BARE_OPEN_RE = re.compile(r'^\s*(?:>\s*)?(?:[-*+]\s*)?(\d{1,3})[.)]\s*[A-Za-z一-鿿]')
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
 
     def _load(pg):
         try:
@@ -2224,7 +2224,7 @@ def _detect_fig_numbering(extract_dir, pages=None):
     公式号**共用 `_digit3_scope`**，不另写一份。
     """
     pages = pages if pages is not None else sorted(
-        glob.glob(os.path.join(extract_dir, 'page_*.json')))
+        glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))
     seen = set()      # 不同图号（系列判据）
     depths = {}       # 段数 -> 命中数
     labels = set()
@@ -2359,7 +2359,7 @@ def _detect_chapter_exercise_shared(extract_dir, pages=None):
     """
     ex_by_ch, item_by_ch = {}, {}
     for pg in (pages if pages is not None else sorted(
-            glob.glob(os.path.join(extract_dir, 'page_*.json')))):
+            glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')))):
         try:
             with open(pg, encoding='utf-8') as f:
                 data = json.load(f)
@@ -2456,7 +2456,7 @@ def _chapter_map_appendix_chapters(extract_dir):
 
 def _ocr_appendix_chapters(extract_dir):
     """chapter_map 未登记附录时，从 OCR 定位 `Appendix X` 标题页（取首个命中页）。"""
-    pages = sorted(glob.glob(os.path.join(extract_dir, 'page_*.json')),
+    pages = sorted(glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')),
                    key=lambda p: int(re.search(r'page_(\d+)\.json', p).group(1)))
     hits = {}
     for p in pages:
@@ -2539,7 +2539,7 @@ _SUPPLEMENT_OCR_RE = re.compile(r'^\s*Suppleme(?:nt|ntary)\s+([A-Z])\b', re.IGNO
 
 def _ocr_supplement_chapters(extract_dir):
     """chapter_map 未登记补篇时，从 OCR 定位 `Supplement X` 标题页。"""
-    pages = sorted(glob.glob(os.path.join(extract_dir, 'page_*.json')),
+    pages = sorted(glob.glob(os.path.join(glob.escape(extract_dir), 'page_*.json')),
                    key=lambda p: int(re.search(r'page_(\d+)\.json', p).group(1)))
     hits = {}
     for p in pages:

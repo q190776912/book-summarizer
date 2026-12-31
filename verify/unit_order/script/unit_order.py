@@ -49,6 +49,7 @@ from verify.script.base import VerifyLayer, LayerResult
 from data.book_structure.book_structure import (
     chapter_json_path, unit_dir_name, prime_chapter_kinds)
 from lib.unit_markers import is_unit_marker_line
+from lib.translation_targets import language
 from lib.unit_integrity import delivery_integrity
 from lib.equation_references import equation_references, reference_ignores
 from lib.unit_order import (check_delivered_order, check_unit_order,
@@ -71,9 +72,11 @@ def _read_manifest(units_dir):
     if not os.path.exists(mpath):
         return None, None
     try:
-        with open(mpath, encoding="utf-8") as f:
+        with open(mpath, encoding="utf-8-sig") as f:
             man = json.load(f)
-    except Exception:
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(man, dict) or not isinstance(man.get("units"), list):
         return None, None
     return (man.get("units") or []), man
 
@@ -87,7 +90,7 @@ def _locate(ext, ch, units_sub="units"):
     if units is None:
         return None, None
     try:
-        with open(cpath, encoding="utf-8") as f:
+        with open(cpath, encoding="utf-8-sig") as f:
             contract = json.load(f)
     except Exception:
         return None, None
@@ -114,8 +117,12 @@ def _pick_units_sub(ext, ch, lang):
     if lang:
         for sub in UNITS_SUBS:
             _units, man = _read_manifest(_units_dir(ext, ch, sub))
-            if _units and str((man or {}).get("language") or "").strip().lower() == lang:
-                return sub
+            if _units:
+                try:
+                    if language(man.get("language")) == lang:
+                        return sub
+                except ValueError:
+                    continue
     return "units"
 
 

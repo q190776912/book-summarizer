@@ -759,7 +759,7 @@ def main():
         target = os.getcwd()
 
     if os.path.isdir(target):
-        files = sorted(glob.glob(os.path.join(target, '*.md')))
+        files = sorted(glob.glob(os.path.join(glob.escape(target), '*.md')))
     elif os.path.isfile(target):
         files = [target]
     else:

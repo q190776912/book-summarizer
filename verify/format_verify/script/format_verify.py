@@ -93,18 +93,11 @@ def check_katex(md_file):
     # MathJax（Obsidian/Typora）报错。纯行形态扫描，并入本层错误集，
     # 使 `verify --all` 自动覆盖这一 KaTeX 校验看不见的盲区。
     try:
-        from check_mathjax import (read_source, scan_text, format_problems,
-                                   scan_control_chars, format_control_chars)
-        source = read_source(md_file)
-        mj = scan_text(source)
-        if mj:
+        from check_mathjax import read_source, source_problems
+        problems = source_problems(md_file, read_source(md_file))
+        if problems:
             has_errors = True
-            lines.extend(format_problems(md_file, mj))
-        # KaTeX 可能把误转义的 \tau、\rho 等静默渲染为普通字母。
-        ctrl = scan_control_chars(source)
-        if ctrl:
-            has_errors = True
-            lines.extend(format_control_chars(md_file, ctrl))
+            lines.extend(problems)
     except Exception as _mj_exc:
         # fail-closed：检测脚本自身失败也不能静默放过
         has_errors = True

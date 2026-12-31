@@ -72,9 +72,9 @@ def main():
     args = ap.parse_args()
 
     corpus = args.corpus or get("corpus_root")
-    maps = sorted(glob.glob(os.path.join(corpus, "*", "*", "_extract",
+    maps = sorted(glob.glob(os.path.join(glob.escape(corpus), "*", "*", "_extract",
                                          "chapter_map.json"))
-                  + glob.glob(os.path.join(corpus, "*", "*", "_extract", "*",
+                  + glob.glob(os.path.join(glob.escape(corpus), "*", "*", "_extract", "*",
                                            "chapter_map.json")))
     for needle in args.filter:
         maps = [m for m in maps if needle in m]
